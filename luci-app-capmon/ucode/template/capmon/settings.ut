@@ -80,15 +80,15 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=20261117034500">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=67afbe01ea3eec96f50d7860dd2cbe04">
 
 <h2 name="content">{{ entityencode(_('App Settings')) }}</h2>
 
 {% include('capmon/root', { labels }) %}
 
-<script src="{{ resource }}/capmon/common.js?v=20261115051500"></script>
-<script src="{{ resource }}/capmon/backup.js?v=20261117050000"></script>
-<script src="{{ resource }}/capmon/ntfy.js?v=20261117195500"></script>
-<script src="{{ resource }}/capmon/settings.js?v=20261117034500"></script>
+<script src="{{ resource }}/capmon/common.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
+<script src="{{ resource }}/capmon/backup.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
+<script src="{{ resource }}/capmon/ntfy.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
+<script src="{{ resource }}/capmon/settings.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
 
 {% include('footer') %}

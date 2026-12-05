@@ -32,7 +32,7 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=20261115051500">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=67afbe01ea3eec96f50d7860dd2cbe04">
 
 <h2 name="content">{{ entityencode(_('About')) }}</h2>
 
@@ -80,7 +80,7 @@
 	</div>
 </div>
 
-<script src="{{ resource }}/capmon/common.js?v=20261115051500"></script>
-<script src="{{ resource }}/capmon/about.js?v=20261115051500"></script>
+<script src="{{ resource }}/capmon/common.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
+<script src="{{ resource }}/capmon/about.js?v=67afbe01ea3eec96f50d7860dd2cbe04"></script>
 
 {% include('footer') %}
