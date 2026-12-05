@@ -8,9 +8,6 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyIrN0Z/fqpDzB/9IUbViZKj3YgRF
 tRW/onSXkQgpTAo5v8TVX4O1qMICi0YMdhpDMaEqugInL2fCO/XlPJ0CmA==
 -----END PUBLIC KEY-----'
 
-KEY_IPK='untrusted comment: capmon package signing key (ipk) public key
-RWRx7zZpnNjIJU6JWYJ/3leIB5Ok790mOROKq6wb+/Ey7YzsQ05KCWku'
-
 say() {
 	printf '\033[%sm%s\033[0m\n' "$1" "$2"
 }
@@ -61,20 +58,8 @@ if command -v apk >/dev/null 2>&1; then
 	apk add "$PKG_FILE" || fail "Package signature verification or installation failed!"
 elif command -v opkg >/dev/null 2>&1; then
 	echo "Detected: opkg (OpenWrt 24.10)"
-	command -v usign >/dev/null 2>&1 || fail "usign is required to verify the package signature but was not found."
-
-	echo "Installing the embedded public key"
-	printf '%s\n' "$KEY_IPK" > "$TMP_DIR/capmon-public.key" || fail "Cannot write the public key."
-	KEY_FP=$(usign -F -p "$TMP_DIR/capmon-public.key") && [ -n "$KEY_FP" ] || fail "Cannot read the public key fingerprint."
-	mkdir -p /etc/opkg/keys || fail "Cannot create /etc/opkg/keys."
-	cp "$TMP_DIR/capmon-public.key" "/etc/opkg/keys/$KEY_FP" || fail "Cannot install the public key."
-	chmod 0644 "/etc/opkg/keys/$KEY_FP"
 
 	download_asset ipk
-	download_asset ipk.sig SIG_FILE
-
-	usign -V -p "/etc/opkg/keys/$KEY_FP" -m "$PKG_FILE" -x "$SIG_FILE" || fail "Package signature verification FAILED! The file may be corrupted or tampered with."
-	echo "Signature verified."
 	opkg install "$PKG_FILE" || fail "Package installation failed!"
 else
 	fail "Neither apk nor opkg found!"
