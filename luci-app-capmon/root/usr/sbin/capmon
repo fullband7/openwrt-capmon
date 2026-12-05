@@ -458,8 +458,20 @@ init_state() {
 }
 
 ct_dump() {
-	conntrack -L -f ipv4 -o extended -z 2> /dev/null
-	conntrack -L -f ipv6 -o extended -z 2> /dev/null
+	local e4 e6 r4 r6 m="" prev=1
+	{
+		e4=$(conntrack -L -f ipv4 -o extended -z 2>&1 1>&3)
+		r4=$?
+		e6=$(conntrack -L -f ipv6 -o extended -z 2>&1 1>&3)
+		r6=$?
+	} 3>&1
+	printf '@@CTRC %d %d\n' "$r4" "$r6"
+	[ "$r4" = 0 ] || m="ipv4 rc=$r4: $e4"
+	[ "$r6" = 0 ] || m="$m${m:+; }ipv6 rc=$r6: $e6"
+	[ -n "$m" ] || return 0
+	[ -f "$RUN/acct" ] && read -r prev < "$RUN/acct"
+	[ "$prev" = 3 ] && return 0
+	logger -t capmon "conntrack collection failed, $(printf '%s' "$m" | tr -c 'A-Za-z0-9 ._:=;()/-' ' ' | tr -s ' ' | cut -c1-200)"
 }
 
 do_sync() {
@@ -503,7 +515,11 @@ do_sync() {
 		ip -o addr show 2> /dev/null
 		echo "@@CT"
 		ct_dump
-	} | awk -v run="$RUN" -v today="$today" -v sday="$DAY" -v yday="$yday" -v pmon="$pmon" -v now="$now" -v kd="$today" -v kw="$(date +%G%V)" -v km="$(date +%Y%m)" -v rname="$rname" -v rmac="$rmac" -v crouter="$crt" -v baseline="$bl" -v antispoof="$asp" -f "$LIBX/lib.awk" -f "$LIBX/sync.awk" || return 1
+	} | awk -v run="$RUN" -v today="$today" -v sday="$DAY" -v yday="$yday" -v pmon="$pmon" -v now="$now" -v kd="$today" -v kw="$(date +%G%V)" -v km="$(date +%Y%m)" -v rname="$rname" -v rmac="$rmac" -v crouter="$crt" -v baseline="$bl" -v antispoof="$asp" -f "$LIBX/lib.awk" -f "$LIBX/sync.awk" || {
+		[ "$(cat "$RUN/acct" 2> /dev/null)" = 3 ] || logger -t capmon "traffic accounting update failed"
+		echo 3 > "$RUN/acct"
+		return 1
+	}
 	apply_block
 	mv "$RUN/stats.new" "$RUN/stats"
 	mv "$RUN/quota.new" "$RUN/quota"
@@ -1385,7 +1401,10 @@ cmd_json() {
 	table_up && act=1
 	app_off && en=0
 	[ -f "$RUN/acct" ] && read -r acct < "$RUN/acct"
-	[ "$acct" = "0" ] || acct=1
+	case "$acct" in
+		0|2|3) acct=0 ;;
+		*) acct=1 ;;
+	esac
 	if load_server; then
 		sc=1
 		is_restored || rs=0

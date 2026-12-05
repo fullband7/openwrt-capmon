@@ -350,6 +350,7 @@ BEGIN {
 	nl6 = 0
 	ctlines = 0
 	ctbytes = 0
+	ctrc = -1
 	P2[0] = 1
 	for (i = 1; i <= 32; i++)
 		P2[i] = P2[i - 1] * 2
@@ -465,6 +466,11 @@ $0 == "@@LEASE" { sec = "lease"; next }
 $0 == "@@WAN" { sec = "wan"; next }
 $0 == "@@ADDR" { sec = "addr"; next }
 $0 == "@@CT" { sec = "ct"; next }
+
+sec == "ct" && /^@@CTRC [0-9]+ [0-9]+$/ {
+	ctrc = $2 + $3
+	next
+}
 
 sec == "arp" && NF >= 4 {
 	if (isv4($1) && $3 != "0x0") {
@@ -645,7 +651,15 @@ END {
 		if (s6[m] != "")
 			printf "add rule inet capmon speed iifname @wanif ip6 daddr { %s } limit name \"ld_%s\" drop\n", s6[m], id > nftout
 	}
-	printf "%d\n", ((ctlines == 0 || ctbytes > 0) ? 1 : 0) > aout
+	if (ctrc != 0)
+		acctst = 3
+	else if (ctlines == 0 || ctbytes == ctlines)
+		acctst = 1
+	else if (ctbytes > 0)
+		acctst = 2
+	else
+		acctst = 0
+	printf "%d\n", acctst > aout
 	close(statout)
 	close(quotaout)
 	close(nftout)
