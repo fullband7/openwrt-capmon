@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-capmon
-PKG_VERSION:=1.7.3
-PKG_RELEASE:=1
+PKG_VERSION:=1.7.4
+PKG_RELEASE:=2
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=Capmon Quota Manager
 
@@ -22,7 +22,6 @@ Advanced per-client quota for monitoring and managing internet upload and downlo
 endef
 
 define Package/luci-app-capmon/conffiles
-/etc/config/capmon
 /etc/capmon/token
 endef
 
@@ -34,7 +33,7 @@ define Package/luci-app-capmon/install
 	$(CP) ./htdocs/luci-static/resources/capmon/. $(1)/www/luci-static/resources/capmon/
 	$(CP) ./root/. $(1)/
 	chmod 0755 $(1)/etc/init.d/capmon $(1)/usr/sbin/capmon $(1)/usr/libexec/rpcd/capmon $(1)/etc/hotplug.d/iface/90-capmon $(1)/etc/hotplug.d/dhcp/90-capmon
-	chmod 0600 $(1)/etc/config/capmon
+	chmod 0644 $(1)/usr/share/capmon/cm-default
 	$(INSTALL_DIR) $(1)/usr/share/ucode/luci/template/capmon
 	$(CP) ./ucode/template/capmon/. $(1)/usr/share/ucode/luci/template/capmon/
 	$(SED) 's/@VERSION@/$(PKG_VERSION)-$(PKG_RELEASE)/g' $(1)/usr/share/ucode/luci/template/capmon/*.ut
@@ -42,7 +41,51 @@ endef
 
 define Package/luci-app-capmon/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || [ -n "$${APK_INSTROOT}" ] && exit 0
+
+cm_seed() {
+	cm_c="$${1}/etc/config/capmon"
+	cm_t="$${1}/usr/share/capmon/cm-default"
+	cm_n="$${1}/etc/config/.capmon.cm-new"
+	rm -f "$$cm_n"
+	if [ -e "$$cm_c" ] || [ -L "$$cm_c" ]; then
+		return 2
+	fi
+	[ -f "$$cm_t" ] && [ -r "$$cm_t" ] || return 1
+	mkdir -p "$${1}/etc/config" || return 1
+	if ( umask 077 && cat "$$cm_t" > "$$cm_n" ) && chmod 0600 "$$cm_n"; then
+		sync
+		ln "$$cm_n" "$$cm_c" 2>/dev/null || [ -e "$$cm_c" ] || mv "$$cm_n" "$$cm_c"
+	fi
+	rm -f "$$cm_n"
+	[ -f "$$cm_c" ] || return 1
+	return 0
+}
+
+if [ -n "$${IPKG_INSTROOT}" ]; then
+	cm_seed "$${IPKG_INSTROOT}"
+	if [ "$$?" = "1" ]; then
+		echo "capmon: cannot create the default configuration" >&2
+		exit 1
+	fi
+	exit 0
+fi
+[ -n "$${APK_INSTROOT}" ] && exit 0
+
+cm_seed ""
+case "$$?" in
+	0)
+		chown 0:0 /etc/config/capmon 2>/dev/null
+		if [ "$${PKG_UPGRADE}" = "1" ]; then
+			logger -t capmon "default configuration created from cm-default (upgrade, configuration was missing)" 2>/dev/null
+		else
+			logger -t capmon "default configuration created from cm-default (fresh install)" 2>/dev/null
+		fi
+		;;
+	1)
+		echo "capmon: cannot create the default configuration" >&2
+		exit 1
+		;;
+esac
 
 chmod 0755 /etc/init.d/capmon 2>/dev/null
 chmod 0755 /usr/sbin/capmon 2>/dev/null
