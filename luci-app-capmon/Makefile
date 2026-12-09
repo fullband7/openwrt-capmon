@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-capmon
-PKG_VERSION:=1.7.4
-PKG_RELEASE:=2
+PKG_VERSION:=1.7.5
+PKG_RELEASE:=3
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=Capmon Quota Manager
 
@@ -13,7 +13,7 @@ define Package/luci-app-capmon
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI Quota Manager - per-client internet statistics and data plans
-  DEPENDS:=+luci-base +rpcd +firewall4 +curl +ca-bundle +jshn +conntrack +cgi-io +jsonfilter
+  DEPENDS:=+luci-base +rpcd +rpcd-mod-ucode +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +firewall4 +curl +ca-bundle +conntrack +cgi-io
   PKGARCH:=all
 endef
 
@@ -32,7 +32,7 @@ define Package/luci-app-capmon/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/capmon
 	$(CP) ./htdocs/luci-static/resources/capmon/. $(1)/www/luci-static/resources/capmon/
 	$(CP) ./root/. $(1)/
-	chmod 0755 $(1)/etc/init.d/capmon $(1)/usr/sbin/capmon $(1)/usr/libexec/rpcd/capmon $(1)/etc/hotplug.d/iface/90-capmon $(1)/etc/hotplug.d/dhcp/90-capmon
+	chmod 0755 $(1)/etc/init.d/capmon $(1)/usr/sbin/capmon $(1)/etc/hotplug.d/iface/90-capmon $(1)/etc/hotplug.d/dhcp/90-capmon
 	chmod 0644 $(1)/usr/share/capmon/cm-default
 	$(INSTALL_DIR) $(1)/usr/share/ucode/luci/template/capmon
 	$(CP) ./ucode/template/capmon/. $(1)/usr/share/ucode/luci/template/capmon/
@@ -89,7 +89,6 @@ esac
 
 chmod 0755 /etc/init.d/capmon 2>/dev/null
 chmod 0755 /usr/sbin/capmon 2>/dev/null
-chmod 0755 /usr/libexec/rpcd/capmon 2>/dev/null
 chmod 0755 /etc/hotplug.d/iface/90-capmon 2>/dev/null
 chmod 0755 /etc/hotplug.d/dhcp/90-capmon 2>/dev/null
 chmod 0600 /etc/config/capmon 2>/dev/null

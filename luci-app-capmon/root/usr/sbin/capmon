@@ -1,0 +1,3552 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { access, chmod, fdopen, lsdir, lstat, mkdir, open, popen, readfile, rename, rmdir, stat, unlink, writefile } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const RUN = '/var/run/capmon';
+const LOCK = '/var/run/capmon.lock';
+const NETLOCK = '/var/run/capmon.net.lock';
+const NTFYLOCK = '/var/run/capmon.ntfy.lock';
+const TOKEN_DIR = '/etc/capmon';
+const TOKEN_FILE = '/etc/capmon/token';
+const LEASES = '/tmp/dhcp.leases';
+const CRON = '/etc/crontabs/root';
+const CRON_CMD = '/usr/sbin/capmon cron';
+const IMPORT = RUN + '/import.up';
+const IMPORT_MAX = 1048576;
+const IMPORT_TAR_MAX = 1060864;
+const IMPORT_NAME = 'capmon-backup.cmbak';
+const ACCT = '/proc/sys/net/netfilter/nf_conntrack_acct';
+const HEADER_V1 = 'type,key,name,ip,up,dn,tup,tdn,seen,limit,period,enabled,used,pkey,since,day';
+const HEADER_V2 = HEADER_V1 + ',yup,ydn';
+const HEADER_V3 = HEADER_V2 + ',mup,mdn,lup,ldn';
+const HEADER = HEADER_V3 + ',wup,wdn,pup,pdn';
+const MAX_PLANS = 128;
+const SPEED_MAX = 10000;
+const PUSH_FAST = 30;
+const PUSH_SLOW = 300;
+const NTFY_DEFAULT_URL = 'https://ntfy.sh';
+const NTFY_MAXTIME = 10;
+const NTFY_BATCH = 10;
+const NTFY_RETRY = 60;
+const UPDATE_REPO = 'fullband7/openwrt-capmon';
+const UPDATE_PKG = 'luci-app-capmon';
+const UPDATE_MAX_BYTES = 120000;
+const UPDATE_FIELD_MAX = 128;
+const UPDATE_BODY_MAX = 10000;
+const UPDATE_CACHE = RUN + '/update.cache';
+const UPDATE_TTL = 600;
+const UPDATE_FAIL_TTL = 30;
+
+let SINCE = '';
+let DAY = '';
+let SRV = null;
+let SRV_MAXTIME = 10;
+let NTFY = null;
+let locks = {};
+
+function shq(s) {
+	return "'" + replace('' + s, /'/g, "'\\''") + "'";
+}
+
+function cmdline(argv) {
+	return join(' ', map(argv, function(a) { return shq(a); }));
+}
+
+function run(argv) {
+	let proc = popen(cmdline(argv) + ' </dev/null >/dev/null 2>&1');
+	if (!proc)
+		return 127;
+	proc.read('all');
+	return proc.close();
+}
+
+function capture(argv, max_bytes) {
+	let proc = popen(cmdline(argv) + ' </dev/null 2>/dev/null');
+	if (!proc)
+		return { out: '', code: 127 };
+	let out = proc.read(max_bytes || 'all') || '';
+	let code = proc.close();
+	return { out: out, code: code };
+}
+
+function spawn_bg(argv) {
+	let proc = popen(cmdline(argv) + ' </dev/null >/dev/null 2>&1 &');
+	if (!proc)
+		return false;
+	proc.read('all');
+	proc.close();
+	return true;
+}
+
+function which(name) {
+	let path = getenv('PATH') || '/usr/sbin:/usr/bin:/sbin:/bin';
+	for (let dir in split(path, ':')) {
+		if (dir != '' && access(dir + '/' + name, 'x'))
+			return true;
+	}
+	return false;
+}
+
+function log_msg(msg) {
+	run(['logger', '-t', 'capmon', msg]);
+}
+
+function getpid() {
+	let s = readfile('/proc/self/stat') || '';
+	return int(split(s, ' ')[0]);
+}
+
+function ensure_run() {
+	let st = lstat(RUN);
+	if (!st) {
+		mkdir(RUN, 448);
+		st = lstat(RUN);
+	}
+	if (st && st.type == 'directory')
+		chmod(RUN, 448);
+}
+
+function is_file(path) {
+	let st = stat(path);
+	return st != null && st.type == 'file';
+}
+
+function file_size(path) {
+	let st = stat(path);
+	return st ? st.size : -1;
+}
+
+function read_trimmed(path) {
+	let data = readfile(path);
+	return data == null ? null : trim(data);
+}
+
+function read_first(path) {
+	let data = readfile(path);
+	if (data == null)
+		return null;
+	return split(data, '\n')[0];
+}
+
+function write_plain(path, content) {
+	return writefile(path, content) == length(content);
+}
+
+function write_atomic(path, content) {
+	let tmp = path + '.new';
+	if (!write_plain(tmp, content))
+		return false;
+	chmod(tmp, 384);
+	if (!rename(tmp, path)) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function append_file(path, content) {
+	let f = open(path, 'a');
+	if (!f)
+		return false;
+	let ok = f.write(content) == length(content);
+	f.close();
+	return ok;
+}
+
+function remove_tree(path) {
+	let st = lstat(path);
+	if (!st)
+		return true;
+	if (st.type != 'directory')
+		return !!unlink(path);
+	for (let entry in lsdir(path) || []) {
+		if (entry != '.' && entry != '..')
+			remove_tree(path + '/' + entry);
+	}
+	return !!rmdir(path);
+}
+
+function cfg_get(section, option) {
+	let value = cursor().get('capmon', section, option);
+	return value == null ? '' : '' + value;
+}
+
+function cfg_get_opt(config, section, option) {
+	let value = cursor().get(config, section, option);
+	return value == null ? '' : '' + value;
+}
+
+function commit_cursor(c) {
+	if (!c.commit('capmon')) {
+		c.revert('capmon');
+		return false;
+	}
+	chmod('/etc/config/capmon', 384);
+	return true;
+}
+
+function lock_acquire(path, nonblock) {
+	if (locks[path])
+		return true;
+	let f = open(path, 'ae');
+	if (!f)
+		return false;
+	if (!f.lock(nonblock ? 'xn' : 'x')) {
+		f.close();
+		return false;
+	}
+	locks[path] = f;
+	return true;
+}
+
+function lock_release(path) {
+	let f = locks[path];
+	if (!f)
+		return;
+	delete locks[path];
+	f.lock('u');
+	f.close();
+}
+
+function locked(fn) {
+	lock_acquire(LOCK, false);
+	let rc = 0;
+	try {
+		rc = fn();
+	}
+	catch (e) {
+		lock_release(LOCK);
+		die(e.message || ('' + e));
+	}
+	lock_release(LOCK);
+	return rc;
+}
+
+function digits(s) {
+	return type(s) == 'string' && match(s, /^[0-9]+$/) != null;
+}
+
+function valid_mac(s) {
+	return type(s) == 'string' && match(s, /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) != null;
+}
+
+function url_blocked() {
+	return index(cfg_get('main', 'server_url'), 'http://') == 0;
+}
+
+function valid_url(s) {
+	if (type(s) != 'string' || length(s) > 120 || index(s, 'https://') != 0)
+		return false;
+	let host = substr(s, 8);
+	return host != '' && match(host, /^[A-Za-z0-9.:_-]+$/) != null;
+}
+
+function valid_limit(s) {
+	return digits(s) && s != '0' && length(s) <= 15;
+}
+
+function valid_speed(s) {
+	return digits(s) && match(s, /^0[0-9]/) == null && length(s) <= 5 && int(s) <= SPEED_MAX;
+}
+
+function valid_token(s) {
+	return type(s) == 'string' && match(s, /^[A-Za-z0-9._-]+$/) != null && length(s) >= 16 && length(s) <= 128;
+}
+
+function valid_pin(s) {
+	if (type(s) != 'string' || index(s, 'sha256//') != 0)
+		return false;
+	let p = substr(s, 8);
+	if (match(p, /^[A-Za-z0-9+\/]+=$/) == null || index(substr(p, 0, length(p) - 1), '=') >= 0)
+		return false;
+	return length(p) == 44;
+}
+
+function valid_id(s) {
+	return type(s) == 'string' && match(s, /^[A-Za-z0-9_-]+$/) != null && length(s) <= 32;
+}
+
+function valid_topic(s) {
+	return type(s) == 'string' && match(s, /^[A-Za-z0-9_-]+$/) != null && length(s) <= 64;
+}
+
+function clean_chars(s, pattern, max_len) {
+	let out = replace('' + s, pattern, '');
+	return max_len ? substr(out, 0, max_len) : out;
+}
+
+function read_token() {
+	return read_first(TOKEN_FILE) || '';
+}
+
+function write_token(token) {
+	mkdir(TOKEN_DIR, 448);
+	chmod(TOKEN_DIR, 448);
+	let tmp = TOKEN_FILE + '.new';
+	if (!write_plain(tmp, token + '\n'))
+		return false;
+	chmod(tmp, 384);
+	if (!rename(tmp, TOKEN_FILE)) {
+		unlink(tmp);
+		return false;
+	}
+	chmod(TOKEN_FILE, 384);
+	return true;
+}
+
+function migrate_token() {
+	let c = cursor();
+	let token = c.get('capmon', 'main', 'token');
+	if (token == null)
+		return;
+	token = '' + token;
+	if (!is_file(TOKEN_FILE) || file_size(TOKEN_FILE) == 0) {
+		if (token != '')
+			write_token(token);
+	}
+	c.delete('capmon', 'main', 'token');
+	commit_cursor(c);
+}
+
+function dayn(ymd) {
+	ymd = '' + ymd;
+	if (length(ymd) != 8 || !digits(ymd))
+		return 0;
+	let y = int(substr(ymd, 0, 4));
+	let m = int(substr(ymd, 4, 2));
+	let d = int(substr(ymd, 6, 2));
+	let a = m < 3 ? 1 : 0;
+	y -= a;
+	m += 12 * a - 3;
+	return 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * m + 2) / 5) + d;
+}
+
+function weekid(ymd) {
+	let days = dayn(ymd);
+	return days == 0 ? 0 : days - (days + 1) % 7;
+}
+
+function valid_day(d) {
+	d = '' + d;
+	if (length(d) != 8 || !digits(d))
+		return false;
+	let y = int(substr(d, 0, 4));
+	let m = int(substr(d, 4, 2));
+	let n = int(substr(d, 6, 2));
+	if (y < 2000 || y > 2099 || m < 1 || m > 12 || n < 1)
+		return false;
+	let mx = int(substr('312831303130313130313031', 2 * m - 2, 2));
+	if (m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
+		mx = 29;
+	return n <= mx;
+}
+
+function prev_day(d) {
+	d = '' + d;
+	if (length(d) != 8 || !digits(d))
+		return '0';
+	let y = int(substr(d, 0, 4));
+	let m = int(substr(d, 4, 2));
+	let n = int(substr(d, 6, 2)) - 1;
+	if (n < 1) {
+		m--;
+		if (m < 1) {
+			m = 12;
+			y--;
+		}
+		n = int(substr('312831303130313130313031', 2 * m - 2, 2));
+		if (m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
+			n = 29;
+	}
+	return sprintf('%04d%02d%02d', y, m, n);
+}
+
+function prev_month(d) {
+	d = substr('' + d, 0, 6);
+	if (length(d) != 6 || !digits(d))
+		return '0';
+	let y = int(substr(d, 0, 4));
+	let m = int(substr(d, 4, 2)) - 1;
+	if (m < 1) {
+		m = 12;
+		y--;
+	}
+	return sprintf('%04d%02d', y, m);
+}
+
+function today_str() {
+	let t = localtime();
+	return sprintf('%04d%02d%02d', t.year, t.mon, t.mday);
+}
+
+function iso_week_key(ymd) {
+	let y = int(substr(ymd, 0, 4));
+	let m = int(substr(ymd, 4, 2));
+	let d = int(substr(ymd, 6, 2));
+	let t = timelocal({ year: y, mon: m, mday: d, hour: 12, min: 0, sec: 0 });
+	let dow = localtime(t).wday;
+	dow = dow == 0 ? 7 : dow;
+	let thu = t + (4 - dow) * 86400;
+	let year = localtime(thu).year;
+	let jan1 = timelocal({ year: year, mon: 1, mday: 1, hour: 12, min: 0, sec: 0 });
+	let week = int((thu - jan1) / 604800) + 1;
+	return sprintf('%04d%02d', year, week);
+}
+
+function write_meta() {
+	write_atomic(RUN + '/meta', SINCE + '\n' + DAY + '\n');
+}
+
+function read_meta() {
+	let fresh = false;
+	SINCE = '';
+	DAY = '';
+	let data = readfile(RUN + '/meta');
+	if (data != null) {
+		let lines = split(data, '\n');
+		SINCE = lines[0] || '';
+		DAY = lines[1] || '';
+	}
+	if (!digits(SINCE)) {
+		SINCE = '' + time();
+		fresh = true;
+	}
+	if (!digits(DAY)) {
+		DAY = today_str();
+		fresh = true;
+	}
+	if (fresh)
+		write_meta();
+}
+
+function split_lines(data) {
+	if (data == null || data == '')
+		return [];
+	let lines = split(data, '\n');
+	if (length(lines) > 0 && lines[length(lines) - 1] == '')
+		pop(lines);
+	return lines;
+}
+
+function read_tsv(path) {
+	let rows = [];
+	for (let line in split_lines(readfile(path)))
+		push(rows, split(line, '\t'));
+	return rows;
+}
+
+function num_str(v) {
+	return sprintf('%.0f', +v);
+}
+
+function push_async() {
+	spawn_bg(['/usr/sbin/capmon', 'push']);
+}
+
+function server_off() {
+	return cfg_get('main', 'server_enabled') != '1';
+}
+
+function app_off() {
+	return cfg_get('main', 'enabled') == '0';
+}
+
+function plan_sec(mac) {
+	return 'plan_' + replace(mac, /:/g, '');
+}
+
+function load_plans() {
+	let rows = [];
+	cursor().foreach('capmon', 'plan', function(sec) {
+		let mac = sec.mac == null ? '' : '' + sec.mac;
+		let name = sec.name == null ? '' : '' + sec.name;
+		let limit = sec.limit == null ? '' : '' + sec.limit;
+		let period = sec.period == null ? '' : '' + sec.period;
+		let enabled = sec.enabled == null ? '' : '' + sec.enabled;
+		let speed = sec.speed == null ? '' : '' + sec.speed;
+		if (!valid_mac(mac) || !valid_limit(limit))
+			return;
+		if (!valid_speed(speed))
+			speed = '0';
+		if (period != 'daily' && period != 'weekly' && period != 'monthly')
+			period = 'none';
+		enabled = enabled == '0' ? '0' : '1';
+		name = clean_chars(name, /[^A-Za-z0-9 ._-]/g, 32);
+		push(rows, join('\t', [mac, name, limit, period, enabled, speed]));
+	});
+	write_atomic(RUN + '/plans', length(rows) ? join('\n', rows) + '\n' : '');
+}
+
+function save_plans(c) {
+	if (!commit_cursor(c))
+		return false;
+	load_plans();
+	return true;
+}
+
+function bool_opt(value, fallback) {
+	if (value == null)
+		return fallback;
+	value = lc('' + value);
+	if (value == '1' || value == 'true' || value == 'yes' || value == 'on' || value == 'enabled')
+		return true;
+	if (value == '0' || value == 'false' || value == 'no' || value == 'off' || value == 'disabled')
+		return false;
+	return fallback;
+}
+
+function opt_list(value) {
+	if (value == null)
+		return [];
+	if (type(value) == 'array')
+		return map(value, function(v) { return '' + v; });
+	return split(trim('' + value), /[ \t]+/);
+}
+
+function network_device(name, ubus_conn) {
+	let dev = '';
+	if (ubus_conn) {
+		let reply = null;
+		try {
+			reply = ubus_conn.call('network.interface.' + name, 'status', {});
+		}
+		catch (e) {
+			reply = null;
+		}
+		if (type(reply) == 'object')
+			dev = '' + (reply.l3_device || reply.device || '');
+	}
+	if (dev == '') {
+		let list = opt_list(cursor().get('network', name, 'device'));
+		dev = length(list) ? list[0] : '';
+	}
+	return dev;
+}
+
+function wan_devices() {
+	let devs = [];
+	let seen = {};
+	let add_dev = function(dev) {
+		dev = '' + (dev || '');
+		if (length(dev) > 15 || match(dev, /^[A-Za-z0-9._-]+$/) == null || seen[dev])
+			return;
+		seen[dev] = true;
+		push(devs, dev);
+	};
+	for (let dev in opt_list(cursor().get('capmon', 'main', 'extra_dev')))
+		add_dev(dev);
+	let ubus_conn = null;
+	try {
+		ubus_conn = connect();
+	}
+	catch (e) {
+		ubus_conn = null;
+	}
+	cursor().foreach('firewall', 'zone', function(sec) {
+		let masq = bool_opt(sec.masq, false);
+		let zname = sec.name == null ? '' : '' + sec.name;
+		if (zname == 'wan' || zname == 'wan6')
+			masq = true;
+		if (!masq)
+			return;
+		let nets = opt_list(sec.network);
+		let devices = opt_list(sec.device);
+		if (!length(nets) && !length(devices) && zname != '')
+			nets = [zname];
+		for (let net in nets)
+			add_dev(network_device(net, ubus_conn));
+		for (let dev in devices)
+			add_dev(dev);
+	});
+	cursor().foreach('network', 'interface', function(sec) {
+		let name = sec['.name'] || '';
+		if (name == 'wan' || name == 'wan6' || index(name, 'wan_') == 0)
+			add_dev(network_device(name, ubus_conn));
+	});
+	if (ubus_conn && ubus_conn.disconnect)
+		ubus_conn.disconnect();
+	return devs;
+}
+
+function nft_text(text) {
+	let proc = popen(cmdline(['nft', '-f', '-']) + ' >/dev/null 2>&1', 'w');
+	if (!proc)
+		return 127;
+	proc.write(text);
+	return proc.close();
+}
+
+function load_rules() {
+	unlink(RUN + '/block.nft');
+	return nft_text('table inet capmon\n' +
+		'delete table inet capmon\n' +
+		'table inet capmon {\n' +
+		'\tset wanif {\n\t\ttype ifname\n\t}\n' +
+		'\tset blkmac {\n\t\ttype ether_addr\n\t}\n' +
+		'\tset blk4 {\n\t\ttype ipv4_addr\n\t}\n' +
+		'\tset blk6 {\n\t\ttype ipv6_addr\n\t}\n' +
+		'\tchain forward {\n' +
+		'\t\ttype filter hook forward priority 10; policy accept;\n' +
+		'\t\toifname @wanif ether saddr @blkmac drop\n' +
+		'\t\tmeta nfproto ipv4 oifname @wanif ip saddr @blk4 drop\n' +
+		'\t\tmeta nfproto ipv6 oifname @wanif ip6 saddr @blk6 drop\n' +
+		'\t\tmeta nfproto ipv4 iifname @wanif ip daddr @blk4 drop\n' +
+		'\t\tmeta nfproto ipv6 iifname @wanif ip6 daddr @blk6 drop\n' +
+		'\t}\n' +
+		'\tchain speed {\n' +
+		'\t\ttype filter hook forward priority 11; policy accept;\n' +
+		'\t}\n' +
+		'}\n');
+}
+
+function table_up() {
+	return run(['nft', 'list', 'table', 'inet', 'capmon']) == 0;
+}
+
+function router_ident() {
+	let name = clean_chars(cfg_get_opt('system', '@system[0]', 'hostname'), /[^A-Za-z0-9._-]/g, 32);
+	if (name == '')
+		name = 'router';
+	let ubus_conn = null;
+	try {
+		ubus_conn = connect();
+	}
+	catch (e) {
+		ubus_conn = null;
+	}
+	let dev = network_device('lan', ubus_conn);
+	if (ubus_conn && ubus_conn.disconnect)
+		ubus_conn.disconnect();
+	if (dev == '')
+		dev = 'br-lan';
+	dev = clean_chars(dev, /[^A-Za-z0-9._-]/g, 0);
+	let mac = '';
+	if (dev != '')
+		mac = lc(read_trimmed('/sys/class/net/' + dev + '/address') || '');
+	if (!valid_mac(mac))
+		mac = '';
+	write_atomic(RUN + '/rid', name + '\n' + mac + '\n');
+}
+
+function offload_mark() {
+	let mark = '';
+	if (cfg_get_opt('firewall', '@defaults[0]', 'flow_offloading') == '1') {
+		mark = 'sw';
+		if (cfg_get_opt('firewall', '@defaults[0]', 'flow_offloading_hw') == '1')
+			mark = 'hw';
+	}
+	if (mark != '')
+		write_atomic(RUN + '/offload', mark + '\n');
+	else
+		unlink(RUN + '/offload');
+}
+
+function do_refresh() {
+	offload_mark();
+	if (run(['nft', 'list', 'set', 'inet', 'capmon', 'wanif']) != 0)
+		return;
+	let devs = wan_devices();
+	write_atomic(RUN + '/wan', length(devs) ? join('\n', devs) + '\n' : '');
+	router_ident();
+	if (length(devs)) {
+		let els = join(', ', map(devs, function(dev) { return '"' + dev + '"'; }));
+		nft_text('flush set inet capmon wanif\nadd element inet capmon wanif { ' + els + ' }\n');
+	}
+	else {
+		run(['nft', 'flush', 'set', 'inet', 'capmon', 'wanif']);
+	}
+}
+
+function apply_block() {
+	if (!table_up())
+		return;
+	let lines = split_lines(readfile(RUN + '/block.new'));
+	let cmp = filter(lines, function(line) { return index(line, 'delete limit ') != 0; });
+	let cmp_text = length(cmp) ? join('\n', cmp) + '\n' : '';
+	write_plain(RUN + '/block.cmp', cmp_text);
+	if (readfile(RUN + '/block.nft') != cmp_text) {
+		if (run(['nft', '-f', RUN + '/block.new']) == 0)
+			rename(RUN + '/block.cmp', RUN + '/block.nft');
+	}
+	unlink(RUN + '/block.new');
+	unlink(RUN + '/block.cmp');
+	let kill = split_lines(readfile(RUN + '/kill.list'));
+	if (!length(kill) || !which('conntrack'))
+		return;
+	for (let addr in kill) {
+		if (index(addr, ':') >= 0) {
+			run(['conntrack', '-D', '-f', 'ipv6', '-s', addr]);
+			run(['conntrack', '-D', '-f', 'ipv6', '-r', addr]);
+		}
+		else if (index(addr, '.') >= 0) {
+			run(['conntrack', '-D', '-s', addr]);
+			run(['conntrack', '-D', '-r', addr]);
+		}
+	}
+}
+
+function sync_san(s) {
+	return substr(replace(s, /[^A-Za-z0-9._-]/g, ''), 0, 63);
+}
+
+function is_v4(s) {
+	return match(s, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) != null;
+}
+
+function v4_ok(s) {
+	if (!is_v4(s))
+		return false;
+	for (let part in split(s, '.')) {
+		if (int(part) > 255)
+			return false;
+	}
+	return true;
+}
+
+function is_v6(s) {
+	return match(s, /^[0-9a-f:.]+$/) != null && index(s, ':') >= 0;
+}
+
+function is_mac_sync(s) {
+	return s != '00:00:00:00:00:00' && valid_mac(s);
+}
+
+function v4_num(s) {
+	let a = split(s, '.');
+	return ((int(a[0]) * 256 + int(a[1])) * 256 + int(a[2])) * 256 + int(a[3]);
+}
+
+function pad4(g) {
+	return substr('0000', 0, 4 - length(g)) + g;
+}
+
+function hex_val(c) {
+	return index('0123456789abcdef', c) - 1;
+}
+
+function v6_expand(s) {
+	if (match(s, /^[0-9a-f:.]+$/) == null)
+		return '';
+	if (index(s, '.') >= 0) {
+		let m = match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/);
+		if (!m)
+			return '';
+		let g = m[0];
+		let a = split(g, '.');
+		s = substr(s, 0, length(s) - length(g)) + sprintf('%x:%x', int(a[0]) * 256 + int(a[1]), int(a[2]) * 256 + int(a[3]));
+	}
+	let out = '';
+	let p = index(s, '::');
+	if (p >= 0) {
+		let l = substr(s, 0, p);
+		let r = substr(s, p + 2);
+		let la = l == '' ? [] : split(l, ':');
+		let ra = r == '' ? [] : split(r, ':');
+		let z = 8 - length(la) - length(ra);
+		if (z < 1)
+			return '';
+		for (let g in la)
+			out += pad4(g);
+		for (let i = 0; i < z; i++)
+			out += '0000';
+		for (let g in ra)
+			out += pad4(g);
+	}
+	else {
+		let la = split(s, ':');
+		if (length(la) != 8)
+			return '';
+		for (let g in la)
+			out += pad4(g);
+	}
+	return length(out) == 32 ? out : '';
+}
+
+function sync_engine(opts, input) {
+	let P2 = [1];
+	for (let i = 1; i <= 32; i++)
+		P2[i] = P2[i - 1] * 2;
+	let stats = {};
+	let plans = {};
+	let quota = {};
+	let oldlim = {};
+	let oldip = {};
+	let blk0 = {};
+	let l4 = [];
+	let l6 = [];
+	let own4 = {};
+	let own6 = {};
+	let wan = {};
+	let a2m = {};
+	let x2m = {};
+	let l2m = {};
+	let mname = {};
+	let iname = {};
+	let qd = {};
+	let leak = {};
+	let rip = '';
+	let ctlines = 0;
+	let ctbytes = 0;
+	let ctrc = -1;
+	let perkey = function(per) {
+		if (per == 'daily')
+			return opts.kd;
+		if (per == 'weekly')
+			return opts.kw;
+		if (per == 'monthly')
+			return opts.km;
+		return '0';
+	};
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) >= 9) {
+			stats[row[0]] = {
+				mac: row[1], ip: row[2], name: row[3],
+				up: +((row[4] != null ? row[4] : 0)), dn: +((row[5] != null ? row[5] : 0)), tup: +((row[6] != null ? row[6] : 0)), tdn: +((row[7] != null ? row[7] : 0)), seen: +((row[8] != null ? row[8] : 0)),
+				yup: +((row[9] != null ? row[9] : 0)), ydn: +((row[10] != null ? row[10] : 0)), mup: +((row[11] != null ? row[11] : 0)), mdn: +((row[12] != null ? row[12] : 0)),
+				lup: +((row[13] != null ? row[13] : 0)), ldn: +((row[14] != null ? row[14] : 0)), wup: +((row[15] != null ? row[15] : 0)), wdn: +((row[16] != null ? row[16] : 0)),
+				pup: +((row[17] != null ? row[17] : 0)), pdn: +((row[18] != null ? row[18] : 0))
+			};
+		}
+	}
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) >= 5 && is_mac_sync(row[0])) {
+			let plan = { limit: +((row[2] != null ? row[2] : 0)), period: row[3], enabled: row[4], qen: false, speed: 0 };
+			if (row[4] == '1' && +((row[2] != null ? row[2] : 0)) > 0)
+				plan.qen = true;
+			if (length(row) >= 6 && row[4] == '1' && +((row[2] != null ? row[2] : 0)) > 0 && match(row[5], /^[1-9][0-9]*$/) != null && length(row[5]) <= 5 && int(row[5]) <= 10000)
+				plan.speed = int(row[5]);
+			plans[row[0]] = plan;
+		}
+	}
+	for (let line in split_lines(readfile(RUN + '/block.nft'))) {
+		let m = match(line, /^add limit inet capmon (l[ud]_[0-9a-f]+) /);
+		if (m)
+			oldlim[m[1]] = true;
+	}
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3)
+			quota[row[0]] = { used: +((row[1] != null ? row[1] : 0)), key: row[2] };
+	}
+	for (let mac in plans) {
+		if (!plans[mac].qen)
+			continue;
+		let ck = perkey(plans[mac].period);
+		let okey = quota[mac] ? quota[mac].key : ck;
+		if (okey == ck && quota[mac] && quota[mac].used >= plans[mac].limit)
+			blk0[mac] = true;
+	}
+	for (let row in read_tsv(RUN + '/blocked')) {
+		if (length(row) >= 2 && row[0] == 'ip')
+			oldip[row[1]] = true;
+	}
+	if (opts.sday != opts.today) {
+		for (let key in stats) {
+			stats[key].yup = opts.sday == opts.yday ? stats[key].tup : 0;
+			stats[key].ydn = opts.sday == opts.yday ? stats[key].tdn : 0;
+			stats[key].tup = 0;
+			stats[key].tdn = 0;
+		}
+	}
+	if (substr(opts.sday, 0, 6) != substr(opts.today, 0, 6)) {
+		for (let key in stats) {
+			stats[key].lup = substr(opts.sday, 0, 6) == opts.pmon ? stats[key].mup : 0;
+			stats[key].ldn = substr(opts.sday, 0, 6) == opts.pmon ? stats[key].mdn : 0;
+			stats[key].mup = 0;
+			stats[key].mdn = 0;
+		}
+	}
+	let wsd = weekid(opts.sday);
+	let wtd = weekid(opts.today);
+	if (wsd != wtd) {
+		for (let key in stats) {
+			stats[key].pup = wsd == wtd - 7 ? stats[key].wup : 0;
+			stats[key].pdn = wsd == wtd - 7 ? stats[key].wdn : 0;
+			stats[key].wup = 0;
+			stats[key].wdn = 0;
+		}
+	}
+	write_plain(RUN + '/blocked.new', '');
+	write_plain(RUN + '/kill.list', '');
+	let addlan = function(fam, addr, len) {
+		len = int(len);
+		if (fam == 'inet') {
+			if (!v4_ok(addr) || len < 0 || len > 32)
+				return;
+			let size = P2[32 - len];
+			push(l4, { size: size, net: int(v4_num(addr) / size) * size });
+		}
+		else {
+			let h = v6_expand(addr);
+			if (h == '' || len < 0 || len > 128)
+				return;
+			let f = int(len / 4);
+			let r = len - f * 4;
+			push(l6, {
+				f: f, r: r, prefix: substr(h, 0, f),
+				value: r > 0 ? int(hex_val(substr(h, f, 1)) / P2[4 - r]) : 0
+			});
+		}
+	};
+	let cls4 = function(addr) {
+		let n = v4_num(addr);
+		if (n < 16777216 || (n >= 2130706432 && n < 2147483648) || (n >= 2851995648 && n < 2852061184) || n >= 3758096384)
+			return 'x';
+		if (own4[addr])
+			return 'r';
+		for (let net in l4) {
+			if (int(n / net.size) * net.size == net.net)
+				return 'l';
+		}
+		return 'w';
+	};
+	let cls6 = function(h) {
+		if (h == '' || h == '00000000000000000000000000000000' || h == '00000000000000000000000000000001')
+			return 'x';
+		if (substr(h, 0, 2) == 'ff')
+			return 'x';
+		if (substr(h, 0, 2) == 'fe' && index('89ab', substr(h, 2, 1)) >= 0)
+			return 'x';
+		if (own6[h])
+			return 'r';
+		for (let net in l6) {
+			if (substr(h, 0, net.f) != net.prefix)
+				continue;
+			if (net.r == 0 || int(hex_val(substr(h, net.f, 1)) / P2[4 - net.r]) == net.value)
+				return 'l';
+		}
+		return 'w';
+	};
+	let mk = function(key, mac, addr) {
+		stats[key] = {
+			mac: mac, ip: addr, name: '-', up: 0, dn: 0, tup: 0, tdn: 0, seen: 0,
+			yup: 0, ydn: 0, mup: 0, mdn: 0, lup: 0, ldn: 0, wup: 0, wdn: 0, pup: 0, pdn: 0
+		};
+	};
+	let credit = function(addr, up, dn) {
+		let mac = '';
+		let key = '';
+		if (addr == 'router') {
+			key = 'router';
+			if (!stats[key])
+				mk(key, '-', rip);
+		}
+		else {
+			if (l2m[addr])
+				mac = l2m[addr];
+			else if (a2m[addr])
+				mac = a2m[addr];
+			else if (index(addr, ':') >= 0 && x2m[v6_expand(addr)])
+				mac = x2m[v6_expand(addr)];
+			if (mac != '') {
+				key = mac;
+				if (!stats[key])
+					mk(key, mac, addr);
+				if (stats[addr] && stats[addr].mac == '-' && addr != key) {
+					let old = stats[addr];
+					let cur = stats[key];
+					cur.up += old.up;
+					cur.dn += old.dn;
+					cur.tup += old.tup;
+					cur.tdn += old.tdn;
+					cur.yup += old.yup;
+					cur.ydn += old.ydn;
+					cur.mup += old.mup;
+					cur.mdn += old.mdn;
+					cur.lup += old.lup;
+					cur.ldn += old.ldn;
+					cur.wup += old.wup;
+					cur.wdn += old.wdn;
+					cur.pup += old.pup;
+					cur.pdn += old.pdn;
+					if (old.seen > cur.seen)
+						cur.seen = old.seen;
+					delete stats[addr];
+				}
+			}
+			else {
+				key = addr;
+				if (!stats[key])
+					mk(key, '-', addr);
+			}
+			if (is_v4(addr))
+				stats[key].ip = addr;
+			else if (stats[key].ip == '-' || stats[key].ip == '')
+				stats[key].ip = addr;
+		}
+		let entry = stats[key];
+		entry.up += up;
+		entry.tup += up;
+		entry.dn += dn;
+		entry.tdn += dn;
+		entry.mup += up;
+		entry.mdn += dn;
+		entry.wup += up;
+		entry.wdn += dn;
+		entry.seen = opts.now;
+		if (mac != '') {
+			if (plans[mac] && plans[mac].qen)
+				qd[mac] = (qd[mac] || 0) + up + dn;
+			if (blk0[mac] && up + dn > 0)
+				leak[addr] = true;
+		}
+	};
+	for (let line in split_lines(input.arp)) {
+		let f = split(trim(line), /[ \t]+/);
+		if (length(f) >= 4 && is_v4(f[0]) && f[2] != '0x0') {
+			let mac = lc(f[3]);
+			if (is_mac_sync(mac))
+				a2m[f[0]] = mac;
+		}
+	}
+	for (let line in split_lines(input.nb6)) {
+		let f = split(trim(line), /[ \t]+/);
+		if (length(f) < 4)
+			continue;
+		for (let i = 0; i < length(f) - 1; i++) {
+			if (f[i] == 'lladdr') {
+				let mac = lc(f[i + 1]);
+				let state = f[length(f) - 1];
+				if (is_mac_sync(mac) && state != 'FAILED' && state != 'INCOMPLETE') {
+					a2m[lc(f[0])] = mac;
+					let x = v6_expand(lc(f[0]));
+					if (x != '')
+						x2m[x] = mac;
+				}
+				break;
+			}
+		}
+	}
+	for (let line in split_lines(input.lease)) {
+		let f = split(trim(line), /[ \t]+/);
+		if (length(f) < 4)
+			continue;
+		let mac = lc(f[1]);
+		let ip = f[2];
+		if (is_mac_sync(mac) && is_v4(ip)) {
+			l2m[ip] = mac;
+			if (f[3] != '*') {
+				let host = sync_san(f[3]);
+				if (host != '') {
+					mname[mac] = host;
+					iname[ip] = host;
+				}
+			}
+		}
+	}
+	for (let line in split_lines(input.wan)) {
+		for (let dev in split(trim(line), /[ \t]+/)) {
+			if (dev != '')
+				wan[dev] = true;
+		}
+	}
+	for (let line in split_lines(input.addr)) {
+		let f = split(trim(line), /[ \t]+/);
+		if (length(f) < 4)
+			continue;
+		let dev = split(f[1], '@')[0];
+		let fam = f[2];
+		let addr = lc(f[3]);
+		let len = fam == 'inet' ? 32 : 128;
+		let p = index(addr, '/');
+		if (p >= 0) {
+			len = substr(addr, p + 1);
+			addr = substr(addr, 0, p);
+		}
+		if (fam == 'inet' && v4_ok(addr)) {
+			own4[addr] = true;
+			if (!wan[dev] && dev != 'lo') {
+				addlan(fam, addr, len);
+				if (rip == '')
+					rip = addr;
+			}
+		}
+		else if (fam == 'inet6') {
+			let x = v6_expand(addr);
+			if (x != '') {
+				own6[x] = true;
+				if (!wan[dev] && dev != 'lo')
+					addlan(fam, addr, len);
+			}
+		}
+	}
+	ctrc = input.ctrc;
+	for (let line in split_lines(input.ct)) {
+		let f = split(trim(line), /[ \t]+/);
+		let fam = f[0] || '';
+		if (fam != 'ipv4' && fam != 'ipv6')
+			continue;
+		ctlines++;
+		let ns = 0;
+		let nd = 0;
+		let nb = 0;
+		let s1 = '';
+		let s2 = '';
+		let b1 = 0;
+		let b2 = 0;
+		for (let i = 3; i < length(f); i++) {
+			let e = index(f[i], '=');
+			if (e < 0)
+				continue;
+			let k = substr(f[i], 0, e);
+			let v = substr(f[i], e + 1);
+			if (k == 'src') {
+				ns++;
+				if (ns == 1)
+					s1 = v;
+				else if (ns == 2)
+					s2 = v;
+			}
+			else if (k == 'dst') {
+				nd++;
+			}
+			else if (k == 'bytes' && digits(v)) {
+				nb++;
+				if (nb == 1)
+					b1 = +v;
+				else if (nb == 2)
+					b2 = +v;
+			}
+		}
+		if (nb < 2 || ns < 2 || nd < 1)
+			continue;
+		ctbytes++;
+		let ca = '';
+		let cc = '';
+		if (fam == 'ipv6') {
+			s1 = lc(s1);
+			s2 = lc(s2);
+			ca = cls6(v6_expand(s1));
+			cc = cls6(v6_expand(s2));
+		}
+		else {
+			if (!v4_ok(s1) || !v4_ok(s2))
+				continue;
+			ca = cls4(s1);
+			cc = cls4(s2);
+		}
+		let host = '';
+		let inv = false;
+		if (ca == 'l' && cc == 'w') {
+			host = s1;
+		}
+		else if (ca == 'w' && cc == 'l') {
+			host = s2;
+			inv = true;
+		}
+		else if (opts.crouter && ca == 'r' && cc == 'w') {
+			host = 'router';
+		}
+		else if (opts.crouter && ca == 'w' && cc == 'r') {
+			host = 'router';
+			inv = true;
+		}
+		else {
+			continue;
+		}
+		if (opts.baseline || (b1 == 0 && b2 == 0))
+			continue;
+		if (!inv)
+			credit(host, b1, b2);
+		else
+			credit(host, b2, b1);
+	}
+	if (opts.crouter && !stats['router'])
+		mk('router', '-', rip);
+	if (opts.crouter && is_mac_sync(opts.rmac))
+		stats['router'].mac = opts.rmac;
+	if (opts.crouter && rip != '' && (stats['router'].ip == '-' || stats['router'].ip == ''))
+		stats['router'].ip = rip;
+	for (let key in stats) {
+		if (key == 'router') {
+			stats[key].name = opts.rname != '' ? opts.rname : '-';
+			continue;
+		}
+		if (stats[key].mac != '-') {
+			if (mname[stats[key].mac])
+				stats[key].name = mname[stats[key].mac];
+		}
+		else if (iname[stats[key].ip]) {
+			stats[key].name = iname[stats[key].ip];
+		}
+	}
+	let stat_lines = [];
+	for (let key in stats) {
+		let entry = stats[key];
+		if (key == 'router') {
+			if (!opts.crouter)
+				continue;
+		}
+		else if (entry.seen > 0 && opts.now - entry.seen > 7776000) {
+			continue;
+		}
+		push(stat_lines, join('\t', [
+			key, entry.mac, entry.ip, entry.name,
+			num_str(entry.up), num_str(entry.dn), num_str(entry.tup), num_str(entry.tdn),
+			num_str(entry.seen), num_str(entry.yup), num_str(entry.ydn), num_str(entry.mup),
+			num_str(entry.mdn), num_str(entry.lup), num_str(entry.ldn), num_str(entry.wup),
+			num_str(entry.wdn), num_str(entry.pup), num_str(entry.pdn)
+		]));
+	}
+	write_plain(RUN + '/stats.new', length(stat_lines) ? join('\n', stat_lines) + '\n' : '');
+	let quota_lines = [];
+	let blk = {};
+	for (let mac in plans) {
+		let ck = perkey(plans[mac].period);
+		let okey = quota[mac] ? quota[mac].key : ck;
+		let used = okey == ck && quota[mac] ? quota[mac].used : 0;
+		if (qd[mac])
+			used += qd[mac];
+		if (plans[mac].limit > 0 && used > plans[mac].limit)
+			used = plans[mac].limit;
+		push(quota_lines, mac + '\t' + num_str(used) + '\t' + ck);
+		if (plans[mac].qen && used >= plans[mac].limit)
+			blk[mac] = true;
+	}
+	write_plain(RUN + '/quota.new', length(quota_lines) ? join('\n', quota_lines) + '\n' : '');
+	let blocked_lines = [];
+	let kill_lines = [];
+	let killed = {};
+	let done_ip = {};
+	let v4s = [];
+	let v6s = [];
+	let macs = [];
+	let addip = function(addr) {
+		if (substr(addr, 0, 5) == 'fe80:' || done_ip[addr])
+			return;
+		if (v4_ok(addr))
+			push(v4s, addr);
+		else if (is_v6(addr) && v6_expand(addr) != '')
+			push(v6s, addr);
+		else
+			return;
+		done_ip[addr] = true;
+		push(blocked_lines, 'ip\t' + addr);
+		if (!oldip[addr] && !killed[addr]) {
+			killed[addr] = true;
+			push(kill_lines, addr);
+		}
+	};
+	let ip_mac = function(addr) {
+		return l2m[addr] || a2m[addr] || '';
+	};
+	for (let mac in blk) {
+		push(macs, mac);
+		push(blocked_lines, 'mac\t' + mac);
+	}
+	for (let addr in a2m) {
+		if (blk[ip_mac(addr)])
+			addip(addr);
+	}
+	for (let addr in l2m) {
+		if (!a2m[addr] && blk[l2m[addr]])
+			addip(addr);
+	}
+	for (let addr in leak) {
+		if (!killed[addr] && (v4_ok(addr) || (is_v6(addr) && v6_expand(addr) != ''))) {
+			killed[addr] = true;
+			push(kill_lines, addr);
+		}
+	}
+	let nft = 'flush set inet capmon blkmac\nflush set inet capmon blk4\nflush set inet capmon blk6\n';
+	if (length(macs))
+		nft += 'add element inet capmon blkmac { ' + join(', ', macs) + ' }\n';
+	if (length(v4s))
+		nft += 'add element inet capmon blk4 { ' + join(', ', v4s) + ' }\n';
+	if (length(v6s))
+		nft += 'add element inet capmon blk6 { ' + join(', ', v6s) + ' }\n';
+	nft += 'add chain inet capmon speed { type filter hook forward priority 11; policy accept; }\nflush chain inet capmon speed\n';
+	nft += 'add chain inet capmon guard { type filter hook forward priority 9; policy accept; }\nflush chain inet capmon guard\n';
+	if (opts.antispoof) {
+		let gip = {};
+		for (let addr in l2m) {
+			if (plans[l2m[addr]] && plans[l2m[addr]].qen && v4_ok(addr)) {
+				if (!gip[l2m[addr]])
+					gip[l2m[addr]] = [];
+				push(gip[l2m[addr]], addr);
+			}
+		}
+		for (let mac in gip)
+			nft += 'add rule inet capmon guard ip saddr { ' + join(', ', gip[mac]) + ' } ether saddr != ' + mac + ' drop\n';
+	}
+	for (let name in oldlim)
+		nft += 'delete limit inet capmon ' + name + '\n';
+	let s4 = {};
+	let s6 = {};
+	let spd_done = {};
+	let spdip = function(addr, mac) {
+		let key = mac + '\x1f' + addr;
+		if (substr(addr, 0, 5) == 'fe80:' || spd_done[key])
+			return;
+		if (v4_ok(addr)) {
+			if (!s4[mac])
+				s4[mac] = [];
+			push(s4[mac], addr);
+		}
+		else if (is_v6(addr) && v6_expand(addr) != '') {
+			if (!s6[mac])
+				s6[mac] = [];
+			push(s6[mac], addr);
+		}
+		else {
+			return;
+		}
+		spd_done[key] = true;
+	};
+	for (let addr in a2m) {
+		let mac = ip_mac(addr);
+		if (plans[mac] && plans[mac].speed > 0)
+			spdip(addr, mac);
+	}
+	for (let addr in l2m) {
+		if (!a2m[addr] && plans[l2m[addr]] && plans[l2m[addr]].speed > 0)
+			spdip(addr, l2m[addr]);
+	}
+	for (let mac in plans) {
+		if (!plans[mac].speed)
+			continue;
+		let id = replace(mac, /:/g, '');
+		let rate = plans[mac].speed * 125000;
+		let burst = plans[mac].speed * 25000;
+		if (burst < 65536)
+			burst = 65536;
+		nft += 'add limit inet capmon lu_' + id + ' { rate over ' + num_str(rate) + ' bytes/second burst ' + num_str(burst) + ' bytes }\n';
+		nft += 'add limit inet capmon ld_' + id + ' { rate over ' + num_str(rate) + ' bytes/second burst ' + num_str(burst) + ' bytes }\n';
+		nft += 'add rule inet capmon speed oifname @wanif ether saddr ' + mac + ' limit name "lu_' + id + '" drop\n';
+		if (s4[mac])
+			nft += 'add rule inet capmon speed iifname @wanif ip daddr { ' + join(', ', s4[mac]) + ' } limit name "ld_' + id + '" drop\n';
+		if (s6[mac])
+			nft += 'add rule inet capmon speed iifname @wanif ip6 daddr { ' + join(', ', s6[mac]) + ' } limit name "ld_' + id + '" drop\n';
+	}
+	write_plain(RUN + '/block.new', nft);
+	write_plain(RUN + '/blocked.new', length(blocked_lines) ? join('\n', blocked_lines) + '\n' : '');
+	write_plain(RUN + '/kill.list', length(kill_lines) ? join('\n', kill_lines) + '\n' : '');
+	let acct_state = 0;
+	if (ctrc != 0)
+		acct_state = 3;
+	else if (ctlines == 0 || ctbytes == ctlines)
+		acct_state = 1;
+	else if (ctbytes > 0)
+		acct_state = 2;
+	write_plain(RUN + '/acct', acct_state + '\n');
+	return true;
+}
+
+function capture_stderr(argv, err_path, max_bytes) {
+	let proc = popen(cmdline(argv) + ' </dev/null 2>' + shq(err_path));
+	if (!proc)
+		return { out: '', code: 127 };
+	let out = proc.read(max_bytes) || '';
+	let code = proc.close();
+	return { out: out, code: code };
+}
+
+function ct_dump() {
+	let err4 = RUN + '/ct4.err';
+	let err6 = RUN + '/ct6.err';
+	let r4 = capture_stderr(['conntrack', '-L', '-f', 'ipv4', '-o', 'extended', '-z'], err4, 33554432);
+	let r6 = capture_stderr(['conntrack', '-L', '-f', 'ipv6', '-o', 'extended', '-z'], err6, 33554432);
+	let msg = '';
+	if (r4.code != 0)
+		msg = 'ipv4 rc=' + r4.code + ': ' + trim(readfile(err4) || '');
+	if (r6.code != 0)
+		msg += (msg != '' ? '; ' : '') + 'ipv6 rc=' + r6.code + ': ' + trim(readfile(err6) || '');
+	unlink(err4);
+	unlink(err6);
+	if (msg != '') {
+		let prev = read_first(RUN + '/acct') || '1';
+		if (prev != '3') {
+			let clean = substr(replace(replace(msg, /[^A-Za-z0-9 ._:=;()\/-]/g, ' '), / +/g, ' '), 0, 200);
+			log_msg('conntrack collection failed, ' + clean);
+		}
+	}
+	return { out: r4.out + r6.out, rc: (r4.code != 0 || r6.code != 0) ? 1 : 0 };
+}
+
+function do_sync(mode) {
+	let now = time();
+	let last = int(read_first(RUN + '/last') || 0);
+	if (!digits(read_first(RUN + '/last') || ''))
+		last = 0;
+	let max_age = 3;
+	if (mode == 'force')
+		max_age = 0;
+	else if (mode == 'stale')
+		max_age = 12;
+	if (max_age > 0 && now - last >= 0 && now - last < max_age)
+		return 0;
+	read_meta();
+	let today = today_str();
+	let yday = '';
+	let pmon = '';
+	if (DAY != today) {
+		yday = prev_day(today);
+		pmon = prev_month(today);
+	}
+	for (let name in ['stats', 'plans', 'quota', 'blocked', 'wan']) {
+		if (!is_file(RUN + '/' + name))
+			write_plain(RUN + '/' + name, '');
+	}
+	if (!is_file(RUN + '/rid'))
+		router_ident();
+	let rid = split_lines(readfile(RUN + '/rid'));
+	let ct = ct_dump();
+	let ok = false;
+	try {
+		ok = sync_engine({
+			today: today, sday: DAY, yday: yday, pmon: pmon, now: now,
+			kd: today, kw: iso_week_key(today), km: substr(today, 0, 6),
+			rname: rid[0] || 'router', rmac: rid[1] || '',
+			crouter: cfg_get('main', 'count_router') != '0',
+			baseline: is_file(RUN + '/baseline'),
+			antispoof: cfg_get('main', 'antispoof') != '0'
+		}, {
+			arp: readfile('/proc/net/arp') || '',
+			nb6: capture(['ip', '-6', 'neigh', 'show'], 4194304).out,
+			lease: readfile(LEASES) || '',
+			wan: readfile(RUN + '/wan') || '',
+			addr: capture(['ip', '-o', 'addr', 'show'], 4194304).out,
+			ct: ct.out, ctrc: ct.rc
+		});
+	}
+	catch (e) {
+		ok = false;
+	}
+	if (!ok) {
+		if ((read_first(RUN + '/acct') || '') != '3')
+			log_msg('traffic accounting update failed');
+		write_plain(RUN + '/acct', '3\n');
+		return 1;
+	}
+	apply_block();
+	rename(RUN + '/stats.new', RUN + '/stats');
+	rename(RUN + '/quota.new', RUN + '/quota');
+	rename(RUN + '/blocked.new', RUN + '/blocked');
+	unlink(RUN + '/baseline');
+	unlink(RUN + '/kill.list');
+	if (DAY != today) {
+		DAY = today;
+		write_meta();
+	}
+	write_plain(RUN + '/last', now + '\n');
+	return 0;
+}
+
+function init_state() {
+	for (let name in ['stats', 'quota']) {
+		if (!is_file(RUN + '/' + name))
+			write_plain(RUN + '/' + name, '');
+	}
+	if (!is_file(RUN + '/plans'))
+		load_plans();
+	read_meta();
+}
+
+function sync_force() {
+	if (table_up())
+		do_sync('force');
+	return 0;
+}
+
+function sync_init() {
+	init_state();
+	return sync_force();
+}
+
+function refresh_all() {
+	do_refresh();
+	load_plans();
+}
+
+function rebuild() {
+	load_rules();
+	do_refresh();
+	do_sync('force');
+}
+
+function reload_all() {
+	init_state();
+	load_plans();
+	rebuild();
+}
+
+function load_server() {
+	if (server_off())
+		return false;
+	let url = cfg_get('main', 'server_url');
+	if (substr(url, length(url) - 1) == '/')
+		url = substr(url, 0, length(url) - 1);
+	let token = read_token();
+	let id = cfg_get('main', 'router_id');
+	let pin = cfg_get('main', 'server_pin');
+	if (!valid_url(url) || !valid_token(token))
+		return false;
+	if (pin != '' && !valid_pin(pin))
+		return false;
+	if (id == '')
+		id = cfg_get_opt('system', '@system[0]', 'hostname');
+	id = clean_chars(id, /[^A-Za-z0-9_-]/g, 32);
+	if (id == '')
+		id = 'router';
+	SRV = { url: url, token: token, id: id, pin: index(url, 'https://') == 0 ? pin : '' };
+	return true;
+}
+
+function is_restored() {
+	return is_file(RUN + '/restored');
+}
+
+function need_restore() {
+	return load_server() && !is_restored();
+}
+
+function srv_http(method, path, body, out) {
+	write_plain(out, '');
+	if (!which('curl'))
+		return { code: '000', rc: 127 };
+	let hdr = RUN + '/hdr.' + getpid();
+	write_plain(hdr, 'X-Auth-Token: ' + SRV.token + '\n');
+	chmod(hdr, 384);
+	let argv = ['curl', '-q', '-sS', '-o', out, '-w', '%{http_code}',
+		'--connect-timeout', '3', '--max-time', '' + SRV_MAXTIME,
+		'--max-filesize', '4194304', '--noproxy', '*', '--proto', '=https',
+		'--tlsv1.2', '-H', '@' + hdr];
+	if (SRV.pin != '')
+		push(argv, '-k', '--pinnedpubkey', SRV.pin);
+	if (method == 'POST')
+		push(argv, '-H', 'Content-Type: text/csv', '--data-binary', '@' + body);
+	push(argv, '--url', SRV.url + path);
+	let result = capture(argv, 64);
+	unlink(hdr);
+	let code = trim(result.out);
+	return { code: code == '' ? '000' : code, rc: result.code };
+}
+
+function mark_error(http) {
+	write_plain(RUN + '/sync_try', time() + '\n');
+	if (http.rc in [4, 51, 58, 59, 60, 77, 83, 90, 91]) {
+		write_plain(RUN + '/sync_err', 'tls\n');
+		return 13;
+	}
+	if (http.code == '401' || http.code == '403' || http.code == '429') {
+		write_plain(RUN + '/sync_err', 'auth\n');
+		return 5;
+	}
+	if (http.code == '000') {
+		write_plain(RUN + '/sync_err', 'offline\n');
+		return 6;
+	}
+	write_plain(RUN + '/sync_err', 'server\n');
+	return 7;
+}
+
+function mark_ok() {
+	let now = time() + '\n';
+	write_plain(RUN + '/sync_try', now);
+	write_plain(RUN + '/sync_ok', now);
+	unlink(RUN + '/sync_err');
+}
+
+function payload_clean(s) {
+	return replace(s, /[^A-Za-z0-9 ._:-]/g, '');
+}
+
+function payload_name(s) {
+	s = payload_clean(s);
+	if (s != '-')
+		s = replace(s, /^-+/, '');
+	return s;
+}
+
+function build_payload() {
+	let qused = {};
+	let qkey = {};
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3) {
+			qused[row[0]] = +row[1];
+			qkey[row[0]] = row[2];
+		}
+	}
+	let plans = [];
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) >= 5) {
+			push(plans, {
+				mac: payload_clean(row[0]), name: payload_name(row[1]),
+				limit: +row[2], period: payload_clean(row[3]),
+				enabled: row[4] == '1' ? 1 : 0
+			});
+		}
+	}
+	let lines = [HEADER];
+	let emit = function(fields) {
+		push(lines, join(',', fields));
+	};
+	emit(['meta', payload_clean(SRV.id), '', '', '', '', '', '', '', '', '', '', '', '', num_str(SINCE), payload_clean(DAY), '', '', '', '', '', '', '', '', '', '']);
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) < 9)
+			continue;
+		let ip = payload_clean(row[2]);
+		emit(['client', payload_clean(row[0]), payload_name(row[3]), ip == '' ? '-' : ip,
+			num_str(row[4]), num_str(row[5]), num_str(row[6]), num_str(row[7]), num_str(row[8]),
+			'', '', '', '', '', '', '',
+			num_str((row[9] != null ? row[9] : 0)), num_str((row[10] != null ? row[10] : 0)), num_str((row[11] != null ? row[11] : 0)), num_str((row[12] != null ? row[12] : 0)),
+			num_str((row[13] != null ? row[13] : 0)), num_str((row[14] != null ? row[14] : 0)), num_str((row[15] != null ? row[15] : 0)), num_str((row[16] != null ? row[16] : 0)),
+			num_str((row[17] != null ? row[17] : 0)), num_str((row[18] != null ? row[18] : 0))]);
+	}
+	for (let plan in plans) {
+		let used = (qused[plan.mac] != null ? qused[plan.mac] : 0);
+		let key = qkey[plan.mac] != null ? payload_clean(qkey[plan.mac]) : '0';
+		emit(['plan', plan.mac, plan.name, '', '', '', '', '', '', num_str(plan.limit),
+			plan.period, '' + plan.enabled, num_str(used), key, '', '',
+			'', '', '', '', '', '', '', '', '', '']);
+	}
+	return join('\n', lines) + '\n';
+}
+
+function prepare_push() {
+	read_meta();
+	if (!write_plain(RUN + '/push.csv', build_payload())) {
+		unlink(RUN + '/push.csv');
+		return 1;
+	}
+	let rows = [];
+	for (let row in read_tsv(RUN + '/stats')) {
+		let fields = [row[0] || ''];
+		for (let i = 4; i <= 18; i++)
+			push(fields, (row[i] != null ? row[i] : ''));
+		push(rows, join('\t', fields));
+	}
+	if (!write_plain(RUN + '/pushed.stats.new', length(rows) ? join('\n', rows) + '\n' : ''))
+		return 1;
+	let quota = readfile(RUN + '/quota');
+	if (quota == null || !write_plain(RUN + '/pushed.quota.new', quota))
+		return 1;
+	return 0;
+}
+
+function push_commit() {
+	if (!is_file(RUN + '/pushed.stats.new') || !is_file(RUN + '/pushed.quota.new'))
+		return 0;
+	rename(RUN + '/pushed.stats.new', RUN + '/pushed.stats');
+	rename(RUN + '/pushed.quota.new', RUN + '/pushed.quota');
+	return 0;
+}
+
+function do_push() {
+	if (!load_server())
+		return 3;
+	if (!is_restored())
+		return 4;
+	if (locked(prepare_push) != 0)
+		return 8;
+	let http = srv_http('POST', '/api/sync?id=' + SRV.id, RUN + '/push.csv', RUN + '/resp');
+	let rc = 0;
+	if (http.code == '200') {
+		locked(push_commit);
+		mark_ok();
+	}
+	else {
+		unlink(RUN + '/pushed.stats.new');
+		unlink(RUN + '/pushed.quota.new');
+		rc = mark_error(http);
+	}
+	unlink(RUN + '/push.csv');
+	unlink(RUN + '/resp');
+	return rc;
+}
+
+function finish_restore() {
+	write_plain(RUN + '/restored', '');
+	mark_ok();
+	read_meta();
+	sync_force();
+}
+
+function restore_empty() {
+	unlink(RUN + '/pushed.stats');
+	unlink(RUN + '/pushed.quota');
+	finish_restore();
+	return 0;
+}
+
+function b_ctr(s) {
+	return digits(s) && length(s) <= 15;
+}
+
+function b_devs(v) {
+	if (v == '')
+		return true;
+	if (match(v, /^[A-Za-z0-9._-]+( [A-Za-z0-9._-]+)*$/) == null)
+		return false;
+	let parts = split(v, ' ');
+	if (length(parts) > 8)
+		return false;
+	for (let part in parts) {
+		if (length(part) > 15)
+			return false;
+	}
+	return true;
+}
+
+function b_cfg(k, v) {
+	if (k == 'interval')
+		return digits(v) && length(v) <= 2 && int(v) >= 5 && int(v) <= 60;
+	if (k == 'count_router' || k == 'server_enabled')
+		return v == '0' || v == '1';
+	if (k == 'server_url')
+		return v == '' || (match(v, /^https:\/\/[A-Za-z0-9.:_-]+$/) != null && length(v) <= 120);
+	if (k == 'server_pin')
+		return v == '' || (match(v, /^sha256\/\/[A-Za-z0-9+\/]+=$/) != null && length(v) == 52);
+	if (k == 'router_id')
+		return v == '' || (match(v, /^[A-Za-z0-9_-]+$/) != null && length(v) <= 32);
+	if (k == 'extra_dev')
+		return b_devs(v);
+	return false;
+}
+
+function b_plan(mac, name, limit, period, enabled) {
+	if (!valid_mac(mac) || match(name, /^[A-Za-z0-9 ._-]*$/) == null || length(name) > 32)
+		return false;
+	if (match(limit, /^[1-9][0-9]*$/) == null || length(limit) > 15)
+		return false;
+	if (period != 'none' && period != 'daily' && period != 'weekly' && period != 'monthly')
+		return false;
+	return enabled == '0' || enabled == '1';
+}
+
+function b_speed(s) {
+	return match(s, /^(0|[1-9][0-9]*)$/) != null && length(s) <= 5 && int(s) <= 10000;
+}
+
+function b_ip(s) {
+	if (s == '-')
+		return true;
+	if (length(s) > 45)
+		return false;
+	if (is_v4(s)) {
+		for (let part in split(s, '.')) {
+			if (length(part) > 3 || int(part) > 255)
+				return false;
+		}
+		return true;
+	}
+	return match(s, /^[0-9a-f:.]+$/) != null && index(s, ':') >= 0;
+}
+
+function b_key(k, mac) {
+	if (length(k) > 45)
+		return false;
+	if (k == 'router')
+		return mac == '-' || valid_mac(mac);
+	if (match(k, /^[0-9a-f:.]+$/) == null)
+		return false;
+	if (valid_mac(k))
+		return mac == k;
+	return mac == '-';
+}
+
+function b_name(s) {
+	return s == '-' || (match(s, /^[A-Za-z0-9._-]+$/) != null && length(s) <= 63);
+}
+
+function b_seen(s) {
+	return digits(s) && length(s) <= 10;
+}
+
+function b_pkey(s) {
+	return digits(s) && length(s) <= 8;
+}
+
+function merge_is_ctr(s) {
+	return digits(s) && length(s) <= 15 && +s <= 9000000000000000;
+}
+
+function merge_is_opt(s) {
+	return s == '' || merge_is_ctr(s);
+}
+
+function merge_delta(lv, pv) {
+	let d = lv - pv;
+	return d < 0 || d > 9000000000000000 ? 0 : d;
+}
+
+function merge_restore() {
+	let stats = {};
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) >= 9) {
+			stats[row[0]] = {
+				mac: row[1], ip: row[2], name: row[3],
+				up: +row[4], dn: +row[5], tup: +row[6], tdn: +row[7], seen: +row[8],
+				yup: +((row[9] != null ? row[9] : 0)), ydn: +((row[10] != null ? row[10] : 0)), mup: +((row[11] != null ? row[11] : 0)), mdn: +((row[12] != null ? row[12] : 0)),
+				lup: +((row[13] != null ? row[13] : 0)), ldn: +((row[14] != null ? row[14] : 0)), wup: +((row[15] != null ? row[15] : 0)), wdn: +((row[16] != null ? row[16] : 0)),
+				pup: +((row[17] != null ? row[17] : 0)), pdn: +((row[18] != null ? row[18] : 0))
+			};
+		}
+	}
+	let plans = {};
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) >= 5 && valid_mac(row[0]))
+			plans[row[0]] = { name: row[1], limit: +row[2], period: row[3], enabled: row[4] };
+	}
+	let quota = {};
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3)
+			quota[row[0]] = { used: +row[1], key: row[2] };
+	}
+	let meta = split_lines(readfile(RUN + '/meta'));
+	let lsince = +((meta[0] != null ? meta[0] : 0));
+	let lday = meta[1] || '';
+	let pushed = {};
+	for (let row in read_tsv(RUN + '/pushed.stats')) {
+		if (length(row) >= 15 && merge_is_ctr(row[1]) && merge_is_ctr(row[2]) && merge_is_ctr(row[3]) && merge_is_ctr(row[4])) {
+			pushed[row[0]] = {
+				up: +row[1], dn: +row[2], tup: +row[3], tdn: +row[4],
+				yup: +row[5], ydn: +row[6], mup: +row[7], mdn: +row[8],
+				lup: +row[9], ldn: +row[10], wup: +row[11], wdn: +row[12],
+				pup: +row[13], pdn: +row[14]
+			};
+		}
+	}
+	let pushed_quota = {};
+	for (let row in read_tsv(RUN + '/pushed.quota')) {
+		if (length(row) >= 3 && merge_is_ctr(row[1]) && digits(row[2]))
+			pushed_quota[row[0]] = { used: +row[1], key: row[2] };
+	}
+	let ssince = 0;
+	let sday = '';
+	let clients = {};
+	let client_count = 0;
+	let server_quota = {};
+	let lines = split_lines(readfile(RUN + '/pull.csv'));
+	for (let i = 1; i < length(lines); i++) {
+		let line = replace(lines[i], /\r$/, '');
+		let f = split(line, ',');
+		if (f[0] == 'meta') {
+			if (digits(f[14] || ''))
+				ssince = +f[14];
+			if (valid_day(f[15] || ''))
+				sday = f[15];
+			continue;
+		}
+		if (f[0] == 'client') {
+			let key = f[1] || '';
+			if (length(key) > 45 || client_count >= 4096)
+				continue;
+			if (!valid_mac(key) && key != 'router' && match(key, /^[0-9a-f:.]+$/) == null)
+				continue;
+			if (((f[2] || '') != '' && !b_name(f[2])) || ((f[3] || '') != '' && !b_ip(f[3])))
+				continue;
+			let valid = true;
+			for (let j = 4; j <= 8; j++) {
+				if (!merge_is_ctr(f[j] || ''))
+					valid = false;
+			}
+			for (let j = 16; j <= 25; j++) {
+				if (!merge_is_opt(f[j] || ''))
+					valid = false;
+			}
+			if (!valid)
+				continue;
+			if (!clients[key])
+				client_count++;
+			clients[key] = {
+				name: (f[2] || '') == '' ? '-' : f[2],
+				ip: (f[3] || '') == '' ? '-' : f[3],
+				up: +f[4], dn: +f[5], tup: +f[6], tdn: +f[7], seen: +f[8],
+				yup: +(f[16] || 0), ydn: +(f[17] || 0), mup: +(f[18] || 0), mdn: +(f[19] || 0),
+				lup: +(f[20] || 0), ldn: +(f[21] || 0), wup: +(f[22] || 0), wdn: +(f[23] || 0),
+				pup: +(f[24] || 0), pdn: +(f[25] || 0)
+			};
+			continue;
+		}
+		if (f[0] == 'plan') {
+			let mac = f[1] || '';
+			if (!valid_mac(mac) || match(f[2] || '', /^[A-Za-z0-9 ._-]*$/) == null || length(f[2] || '') > 32)
+				continue;
+			if (!merge_is_ctr(f[9] || '') || !merge_is_ctr(f[12] || ''))
+				continue;
+			if (f[10] != 'none' && f[10] != 'daily' && f[10] != 'weekly' && f[10] != 'monthly')
+				continue;
+			if ((f[11] != '0' && f[11] != '1') || !digits(f[13] || ''))
+				continue;
+			server_quota[mac] = { used: +f[12], key: f[13] };
+		}
+	}
+	let sameday = sday == lday;
+	let prevday = sday == prev_day(DAY);
+	let smon = substr(sday, 0, 6);
+	let samemon = smon == substr(lday, 0, 6);
+	let prevmon = smon == prev_month(DAY);
+	let swk = weekid(sday);
+	let lwk = weekid(lday);
+	let samewk = swk == lwk;
+	let prevwk = swk == lwk - 7;
+	let pushed_lines = [];
+	for (let key in clients) {
+		let client = clients[key];
+		let local = stats[key];
+		let base = {
+			up: 0, dn: 0, tup: 0, tdn: 0, yup: 0, ydn: 0, mup: 0, mdn: 0,
+			lup: 0, ldn: 0, wup: 0, wdn: 0, pup: 0, pdn: 0
+		};
+		if (local) {
+			base = {
+				up: local.up, dn: local.dn, tup: local.tup, tdn: local.tdn,
+				yup: local.yup, ydn: local.ydn, mup: local.mup, mdn: local.mdn,
+				lup: local.lup, ldn: local.ldn, wup: local.wup, wdn: local.wdn,
+				pup: local.pup, pdn: local.pdn
+			};
+			if (local.name == '-')
+				local.name = client.name;
+			if (local.ip == '-' || local.ip == '')
+				local.ip = client.ip;
+			if (client.seen > local.seen)
+				local.seen = client.seen;
+		}
+		else {
+			local = {
+				mac: valid_mac(key) ? key : '-', ip: client.ip, name: client.name,
+				up: 0, dn: 0, tup: 0, tdn: 0, seen: client.seen,
+				yup: 0, ydn: 0, mup: 0, mdn: 0, lup: 0, ldn: 0,
+				wup: 0, wdn: 0, pup: 0, pdn: 0
+			};
+			stats[key] = local;
+		}
+		let prev = pushed[key] || {
+			up: 0, dn: 0, tup: 0, tdn: 0, yup: 0, ydn: 0, mup: 0, mdn: 0,
+			lup: 0, ldn: 0, wup: 0, wdn: 0, pup: 0, pdn: 0
+		};
+		local.up = client.up + merge_delta(base.up, prev.up);
+		local.dn = client.dn + merge_delta(base.dn, prev.dn);
+		let pu_y = 0;
+		let pd_y = 0;
+		let pu_m = 0;
+		let pd_m = 0;
+		let pu_l = 0;
+		let pd_l = 0;
+		let pu_w = 0;
+		let pd_w = 0;
+		let pu_p = 0;
+		let pd_p = 0;
+		if (sameday) {
+			local.tup = client.tup + merge_delta(base.tup, prev.tup);
+			local.tdn = client.tdn + merge_delta(base.tdn, prev.tdn);
+			local.yup = client.yup + merge_delta(base.yup, prev.yup);
+			local.ydn = client.ydn + merge_delta(base.ydn, prev.ydn);
+			pu_y = client.yup;
+			pd_y = client.ydn;
+		}
+		else if (prevday) {
+			local.yup = client.tup + base.yup;
+			local.ydn = client.tdn + base.ydn;
+			pu_y = client.tup;
+			pd_y = client.tdn;
+		}
+		if (samemon) {
+			local.mup = client.mup + merge_delta(base.mup, prev.mup);
+			local.mdn = client.mdn + merge_delta(base.mdn, prev.mdn);
+			local.lup = client.lup + merge_delta(base.lup, prev.lup);
+			local.ldn = client.ldn + merge_delta(base.ldn, prev.ldn);
+			pu_m = client.mup;
+			pd_m = client.mdn;
+			pu_l = client.lup;
+			pd_l = client.ldn;
+		}
+		else if (prevmon) {
+			local.lup = client.mup + base.lup;
+			local.ldn = client.mdn + base.ldn;
+			pu_l = client.mup;
+			pd_l = client.mdn;
+		}
+		if (samewk) {
+			local.wup = client.wup + merge_delta(base.wup, prev.wup);
+			local.wdn = client.wdn + merge_delta(base.wdn, prev.wdn);
+			local.pup = client.pup + merge_delta(base.pup, prev.pup);
+			local.pdn = client.pdn + merge_delta(base.pdn, prev.pdn);
+			pu_w = client.wup;
+			pd_w = client.wdn;
+			pu_p = client.pup;
+			pd_p = client.pdn;
+		}
+		else if (prevwk) {
+			local.pup = client.wup + base.pup;
+			local.pdn = client.wdn + base.pdn;
+			pu_p = client.wup;
+			pd_p = client.wdn;
+		}
+		push(pushed_lines, join('\t', [
+			key, num_str(client.up), num_str(client.dn),
+			num_str(sameday ? client.tup : 0), num_str(sameday ? client.tdn : 0),
+			num_str(pu_y), num_str(pd_y), num_str(pu_m), num_str(pd_m),
+			num_str(pu_l), num_str(pd_l), num_str(pu_w), num_str(pd_w),
+			num_str(pu_p), num_str(pd_p)
+		]));
+	}
+	write_plain(RUN + '/pushed.stats.merge', length(pushed_lines) ? join('\n', pushed_lines) + '\n' : '');
+	let stat_lines = [];
+	for (let key in stats) {
+		let entry = stats[key];
+		push(stat_lines, join('\t', [
+			key, entry.mac, entry.ip, entry.name,
+			num_str(entry.up), num_str(entry.dn), num_str(entry.tup), num_str(entry.tdn),
+			num_str(entry.seen), num_str(entry.yup), num_str(entry.ydn), num_str(entry.mup),
+			num_str(entry.mdn), num_str(entry.lup), num_str(entry.ldn), num_str(entry.wup),
+			num_str(entry.wdn), num_str(entry.pup), num_str(entry.pdn)
+		]));
+	}
+	write_plain(RUN + '/stats.merge', length(stat_lines) ? join('\n', stat_lines) + '\n' : '');
+	let quota_lines = [];
+	let pushed_quota_lines = [];
+	for (let mac in plans) {
+		if (plans[mac].limit <= 0)
+			continue;
+		let local_used = quota[mac] ? quota[mac].used : 0;
+		let local_key = quota[mac] ? quota[mac].key : (server_quota[mac] ? server_quota[mac].key : '0');
+		let prev_used = pushed_quota[mac] && pushed_quota[mac].key == local_key ? pushed_quota[mac].used : 0;
+		let used = local_used;
+		if (server_quota[mac] && server_quota[mac].key == local_key)
+			used = server_quota[mac].used + merge_delta(local_used, prev_used);
+		if (used > plans[mac].limit)
+			used = plans[mac].limit;
+		push(quota_lines, mac + '\t' + num_str(used) + '\t' + local_key);
+		if (server_quota[mac])
+			push(pushed_quota_lines, mac + '\t' + num_str(server_quota[mac].used) + '\t' + server_quota[mac].key);
+	}
+	write_plain(RUN + '/quota.merge', length(quota_lines) ? join('\n', quota_lines) + '\n' : '');
+	write_plain(RUN + '/pushed.quota.merge', length(pushed_quota_lines) ? join('\n', pushed_quota_lines) + '\n' : '');
+	let since = lsince;
+	if (ssince > 0 && (since <= 0 || ssince < since))
+		since = ssince;
+	write_plain(RUN + '/meta.merge', num_str(since) + '\n' + lday + '\n');
+	return true;
+}
+
+function apply_restore(sig) {
+	if (is_restored())
+		return 0;
+	if (!load_server() || SRV.url + ' ' + SRV.id != sig)
+		return 8;
+	let header = replace(read_first(RUN + '/pull.csv') || '', /\r$/, '');
+	if (header != HEADER && header != HEADER_V3 && header != HEADER_V2 && header != HEADER_V1) {
+		write_plain(RUN + '/sync_err', 'server\n');
+		write_plain(RUN + '/sync_try', time() + '\n');
+		return 8;
+	}
+	do_sync('force');
+	let ok = false;
+	try {
+		ok = merge_restore();
+	}
+	catch (e) {
+		ok = false;
+	}
+	if (!ok) {
+		write_plain(RUN + '/sync_err', 'server\n');
+		return 8;
+	}
+	rename(RUN + '/stats.merge', RUN + '/stats');
+	rename(RUN + '/quota.merge', RUN + '/quota');
+	rename(RUN + '/meta.merge', RUN + '/meta');
+	rename(RUN + '/pushed.stats.merge', RUN + '/pushed.stats');
+	rename(RUN + '/pushed.quota.merge', RUN + '/pushed.quota');
+	finish_restore();
+	return 0;
+}
+
+function do_restore() {
+	if (!load_server())
+		return 3;
+	if (is_restored())
+		return 0;
+	let sig = SRV.url + ' ' + SRV.id;
+	let http = srv_http('GET', '/api/data?id=' + SRV.id, '', RUN + '/pull.csv');
+	let rc = 0;
+	if (http.code == '200') {
+		rc = locked(function() { return apply_restore(sig); });
+	}
+	else if (http.code == '204' || http.code == '404') {
+		locked(restore_empty);
+	}
+	else {
+		rc = mark_error(http);
+	}
+	unlink(RUN + '/pull.csv');
+	return rc;
+}
+
+function gen_topic() {
+	let raw = readfile('/dev/urandom', 16);
+	if (raw == null || length(raw) != 16)
+		return null;
+	let hex = '';
+	for (let i = 0; i < 16; i++)
+		hex += sprintf('%02x', ord(raw, i));
+	let topic = 'capmon-' + hex;
+	return valid_topic(topic) ? topic : null;
+}
+
+function ntfy_on() {
+	return cfg_get('ntfy', 'enabled') == '1';
+}
+
+function load_ntfy() {
+	let url = cfg_get('ntfy', 'server');
+	if (substr(url, length(url) - 1) == '/')
+		url = substr(url, 0, length(url) - 1);
+	if (url == '')
+		url = NTFY_DEFAULT_URL;
+	let topic = cfg_get('ntfy', 'topic');
+	if (!valid_url(url) || !valid_topic(topic))
+		return false;
+	NTFY = { url: url, topic: topic };
+	return true;
+}
+
+function ntfy_send(payload) {
+	let body = RUN + '/ntfy.body.' + getpid();
+	if (!write_plain(body, payload + '\n'))
+		return 19;
+	chmod(body, 384);
+	let rc = 19;
+	let code = '000';
+	if (which('curl')) {
+		let hdr = RUN + '/ntfy.hdr.' + getpid();
+		write_plain(hdr, 'Content-Type: application/json\n');
+		let result = capture(['curl', '-q', '-sS', '-o', '/dev/null', '-w', '%{http_code}',
+			'--connect-timeout', '5', '--max-time', '' + NTFY_MAXTIME,
+			'--max-filesize', '65536', '--noproxy', '*', '--proto', '=https',
+			'--tlsv1.2', '-H', '@' + hdr, '--data-binary', '@' + body,
+			'--url', NTFY.url], 64);
+		unlink(hdr);
+		code = trim(result.out) || '000';
+		rc = result.rc;
+	}
+	else {
+		rc = 127;
+	}
+	unlink(body);
+	if (rc in [4, 35, 51, 58, 59, 60, 77, 83, 90, 91])
+		return 20;
+	if (code == '200')
+		return 0;
+	if (code == '401' || code == '403')
+		return 17;
+	if (code == '000')
+		return 18;
+	return 19;
+}
+
+function ntfy_fmt(bytes) {
+	let units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+	let value = +bytes;
+	let i = 0;
+	while (value >= 1024 && i < 5) {
+		value /= 1024;
+		i++;
+	}
+	if (i == 0 || value >= 100)
+		return sprintf('%d %s', value, units[i]);
+	if (value >= 10)
+		return sprintf('%.1f %s', value, units[i]);
+	return sprintf('%.2f %s', value, units[i]);
+}
+
+function ntfy_scan() {
+	if (!is_file(RUN + '/plans') || !is_file(RUN + '/quota'))
+		return;
+	let rname = read_first(RUN + '/rid') || 'router';
+	if (!is_file(RUN + '/ntfy.state'))
+		write_plain(RUN + '/ntfy.state', '');
+	let state = {};
+	for (let row in read_tsv(RUN + '/ntfy.state')) {
+		if (length(row) >= 3)
+			state[row[0]] = { key: row[1], level: int(row[2]) };
+	}
+	let quota = {};
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3)
+			quota[row[0]] = { used: +row[1], key: row[2] };
+	}
+	let hostnames = {};
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) >= 4 && valid_mac(row[1]) && row[3] != '-' && length(row[3]) <= 63 &&
+			match(row[3], /^[A-Za-z0-9._-]+$/) != null && !hostnames[row[1]])
+			hostnames[row[1]] = row[3];
+	}
+	let pct = [0, 50, 20, 10];
+	let pri = [0, 3, 4, 5];
+	let tags = ['', 'chart_with_downwards_trend', 'warning', 'rotating_light'];
+	let state_lines = [];
+	let queue = [];
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) < 5)
+			continue;
+		let mac = row[0];
+		let limit = +row[2];
+		if (row[4] != '1' || limit <= 0 || !valid_mac(mac))
+			continue;
+		let used = quota[mac] ? quota[mac].used : 0;
+		let key = quota[mac] ? quota[mac].key : '0';
+		if (used > limit)
+			used = limit;
+		let remaining = (limit - used) * 100 / limit;
+		let cur = remaining <= 10 ? 3 : remaining <= 20 ? 2 : remaining <= 50 ? 1 : 0;
+		let prev = cur;
+		if (state[mac])
+			prev = state[mac].key != key ? 0 : state[mac].level;
+		let stored = cur > prev ? prev : cur;
+		push(state_lines, mac + '\t' + key + '\t' + stored);
+		if (cur > prev) {
+			let name = row[1] != '' ? row[1] : (hostnames[mac] || 'client-' + substr(mac, 9));
+			let message = 'Client: ' + name + '\nRemaining: ' + ntfy_fmt(limit - used) +
+				' of ' + ntfy_fmt(limit) + '\nRouter: ' + rname;
+			push(queue, {
+				mac: mac, key: key, level: cur,
+				payload: sprintf('%J', {
+					topic: NTFY.topic,
+					title: 'Data plan: ' + pct[cur] + '% remaining',
+					message: message,
+					priority: pri[cur],
+					tags: [tags[cur]]
+				})
+			});
+		}
+	}
+	write_plain(RUN + '/ntfy.state.new', length(state_lines) ? join('\n', state_lines) + '\n' : '');
+	let ack = {};
+	if (length(queue)) {
+		let last_fail = read_first(RUN + '/ntfy.fail') || '';
+		let backoff = digits(last_fail) && time() - int(last_fail) >= 0 && time() - int(last_fail) < NTFY_RETRY;
+		if (!backoff) {
+			let sent = 0;
+			for (let item in queue) {
+				if (sent >= NTFY_BATCH)
+					break;
+				if (sent > 0)
+					sleep(1000);
+				if (ntfy_send(item.payload) != 0) {
+					write_plain(RUN + '/ntfy.fail', time() + '\n');
+					break;
+				}
+				unlink(RUN + '/ntfy.fail');
+				ack[item.mac] = item.mac + '\t' + item.key + '\t' + item.level;
+				sent++;
+			}
+		}
+	}
+	if (length(keys(ack))) {
+		let lines = [];
+		for (let line in split_lines(readfile(RUN + '/ntfy.state.new'))) {
+			let mac = split(line, '\t')[0];
+			push(lines, ack[mac] || line);
+		}
+		write_plain(RUN + '/ntfy.state.tmp', length(lines) ? join('\n', lines) + '\n' : '');
+		rename(RUN + '/ntfy.state.tmp', RUN + '/ntfy.state');
+	}
+	else {
+		rename(RUN + '/ntfy.state.new', RUN + '/ntfy.state');
+	}
+	unlink(RUN + '/ntfy.state.new');
+	unlink(RUN + '/ntfy.state.tmp');
+}
+
+function export_data() {
+	let interval = cfg_get('main', 'interval');
+	let count_router = cfg_get('main', 'count_router');
+	let server_url = cfg_get('main', 'server_url');
+	let server_pin = cfg_get('main', 'server_pin');
+	let server_enabled = cfg_get('main', 'server_enabled');
+	let router_id = cfg_get('main', 'router_id');
+	let extra_dev = cfg_get('main', 'extra_dev');
+	if (!b_cfg('interval', interval))
+		interval = '10';
+	if (!b_cfg('count_router', count_router))
+		count_router = '1';
+	if (!b_cfg('server_url', server_url))
+		server_url = '';
+	if (!b_cfg('server_pin', server_pin))
+		server_pin = '';
+	if (!b_cfg('server_enabled', server_enabled))
+		server_enabled = '0';
+	if (!b_cfg('router_id', router_id))
+		router_id = '';
+	if (!b_cfg('extra_dev', extra_dev))
+		extra_dev = '';
+	let now = time();
+	let today = today_str();
+	let since = SINCE;
+	let day = DAY;
+	if (!digits(since) || length(since) > 10 || +since < 946684800 || +since > now + 172800)
+		since = '' + now;
+	if (!valid_day(day) || dayn(day) > dayn(today) + 2)
+		day = today;
+	let plan_limits = {};
+	let plan_lines = [];
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) >= 5 && length(plan_lines) < 128 && !plan_limits[row[0]] &&
+			b_plan(row[0], row[1], row[2], row[3], row[4])) {
+			plan_limits[row[0]] = +row[2];
+			push(plan_lines, 'plan,' + row[0] + ',' + row[1] + ',' + num_str(row[2]) + ',' +
+				row[3] + ',' + row[4] + ',' + (b_speed(row[5] || '') ? num_str(row[5]) : '0'));
+		}
+	}
+	let quota_done = {};
+	let quota_lines = [];
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3 && plan_limits[row[0]] && !quota_done[row[0]] && b_ctr(row[1]) && b_pkey(row[2])) {
+			quota_done[row[0]] = true;
+			let used = +row[1] > plan_limits[row[0]] ? plan_limits[row[0]] : +row[1];
+			push(quota_lines, 'quota,' + row[0] + ',' + num_str(used) + ',' + row[2]);
+		}
+	}
+	let stat_done = {};
+	let stat_lines = [];
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) < 19 || length(stat_lines) >= 4096 || stat_done[row[0]])
+			continue;
+		if (!b_key(row[0], row[1]) || !b_ip(row[2]) || !b_name(row[3]) || !b_seen(row[8]))
+			continue;
+		let valid = true;
+		for (let i = 4; i <= 18; i++) {
+			if (i != 8 && !b_ctr(row[i]))
+				valid = false;
+		}
+		if (!valid)
+			continue;
+		stat_done[row[0]] = true;
+		let line = 'stat,' + row[0] + ',' + row[1] + ',' + row[2] + ',' + row[3];
+		for (let i = 4; i <= 18; i++)
+			line += ',' + num_str(row[i]);
+		push(stat_lines, line);
+	}
+	let out = [];
+	push(out, 'capmon-backup,1,' + now);
+	push(out, 'cfg,interval,' + num_str(interval));
+	push(out, 'cfg,count_router,' + count_router);
+	push(out, 'cfg,server_url,' + server_url);
+	push(out, 'cfg,server_pin,' + server_pin);
+	push(out, 'cfg,server_enabled,' + server_enabled);
+	push(out, 'cfg,router_id,' + router_id);
+	push(out, 'cfg,extra_dev,' + extra_dev);
+	for (let line in plan_lines)
+		push(out, line);
+	push(out, 'meta,' + since + ',' + day);
+	for (let line in stat_lines)
+		push(out, line);
+	for (let line in quota_lines)
+		push(out, line);
+	push(out, 'end,' + length(out));
+	return join('\n', out) + '\n';
+}
+
+function cmd_export() {
+	lock_acquire(LOCK, false);
+	init_state();
+	if (table_up())
+		do_sync('force');
+	read_meta();
+	let data = export_data();
+	lock_release(LOCK);
+	print(data);
+	return 0;
+}
+
+function cmd_export_json() {
+	let out = RUN + '/export.out';
+	lock_acquire(LOCK, false);
+	init_state();
+	if (table_up())
+		do_sync('force');
+	read_meta();
+	let data = export_data();
+	lock_release(LOCK);
+	if (!write_plain(out, data)) {
+		unlink(out);
+		print('{"error":"failed"}\n');
+		return 0;
+	}
+	print(sprintf('%J', { data: data }) + '\n');
+	unlink(out);
+	return 0;
+}
+
+function json_clean(s) {
+	return replace(s, /[^A-Za-z0-9._:-]/g, '');
+}
+
+function cmd_json() {
+	lock_acquire(LOCK, false);
+	init_state();
+	if (table_up())
+		do_sync('stale');
+	read_meta();
+	lock_release(LOCK);
+	let active = table_up();
+	let enabled = !app_off();
+	let acct = read_first(RUN + '/acct') || '1';
+	acct = acct == '0' || acct == '2' || acct == '3' ? false : true;
+	let configured = false;
+	let restored = true;
+	if (load_server()) {
+		configured = true;
+		restored = is_restored();
+	}
+	let disabled = server_off();
+	let sync_ok = read_first(RUN + '/sync_ok') || '';
+	let sync_try = read_first(RUN + '/sync_try') || '';
+	let sync_err = read_first(RUN + '/sync_err') || '';
+	let offload = read_first(RUN + '/offload') || '';
+	if (offload != 'hw' && offload != 'sw')
+		offload = '';
+	if (!digits(sync_ok))
+		sync_ok = '0';
+	if (!digits(sync_try))
+		sync_try = '0';
+	if (sync_err == '' && url_blocked())
+		sync_err = 'insecure';
+	if (sync_err != 'offline' && sync_err != 'auth' && sync_err != 'server' &&
+		sync_err != 'tls' && sync_err != 'insecure')
+		sync_err = '';
+	let qused = {};
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (length(row) >= 3)
+			qused[row[0]] = +row[1];
+	}
+	let plans = [];
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (length(row) < 5)
+			continue;
+		let mac = json_clean(row[0]);
+		let limit = +row[2];
+		let used = (qused[mac] != null ? qused[mac] : 0);
+		if (limit > 0 && used > limit)
+			used = limit;
+		let penabled = row[4] == '1';
+		push(plans, {
+			mac: mac,
+			name: substr(replace(row[1], /[^A-Za-z0-9 ._-]/g, ''), 0, 32),
+			limit: limit,
+			period: json_clean(row[3]),
+			enabled: penabled,
+			speed: digits(row[5] || '') && length(row[5]) <= 5 ? int(row[5]) : 0,
+			used: used,
+			exceeded: penabled && limit > 0 && used >= limit
+		});
+	}
+	let clients = [];
+	let total = { up: 0, dn: 0, tup: 0, tdn: 0, yup: 0, ydn: 0, lup: 0, ldn: 0, pup: 0, pdn: 0 };
+	for (let row in read_tsv(RUN + '/stats')) {
+		if (length(row) < 9)
+			continue;
+		let client = {
+			mac: json_clean(row[1]), ip: json_clean(row[2]), name: json_clean(row[3]),
+			router: row[0] == 'router',
+			up: +row[4], dn: +row[5], tup: +row[6], tdn: +row[7],
+			yup: +((row[9] != null ? row[9] : 0)), ydn: +((row[10] != null ? row[10] : 0)),
+			lup: +((row[13] != null ? row[13] : 0)), ldn: +((row[14] != null ? row[14] : 0)),
+			pup: +((row[17] != null ? row[17] : 0)), pdn: +((row[18] != null ? row[18] : 0)),
+			seen: +row[8]
+		};
+		push(clients, client);
+		total.up += client.up;
+		total.dn += client.dn;
+		total.tup += client.tup;
+		total.tdn += client.tdn;
+		total.yup += client.yup;
+		total.ydn += client.ydn;
+		total.lup += client.lup;
+		total.ldn += client.ldn;
+		total.pup += client.pup;
+		total.pdn += client.pdn;
+	}
+	print(sprintf('%J', {
+		since: +SINCE, day: json_clean(DAY), now: time(),
+		acct: acct, active: active, enabled: enabled, offload: json_clean(offload),
+		total: total, clients: clients, plans: plans,
+		sync: {
+			configured: configured, disabled: disabled, restored: restored,
+			ok: +sync_ok, try: +sync_try, error: json_clean(sync_err)
+		}
+	}) + '\n');
+	return 0;
+}
+
+function import_clean() {
+	for (let name in ['stats.imp', 'quota.imp', 'meta.imp', 'cfg.imp', 'import.in'])
+		unlink(RUN + '/' + name);
+	remove_tree(RUN + '/import.tgz');
+}
+
+function tar_field(data, offset, size) {
+	let field = substr(data, offset, size);
+	let end = index(field, '\x00');
+	return end >= 0 ? substr(field, 0, end) : field;
+}
+
+function import_unpack() {
+	let unpacked = capture(['gzip', '-dc', RUN + '/import.tgz'], IMPORT_TAR_MAX + 1);
+	if (unpacked.code != 0)
+		return false;
+	let tar = unpacked.out;
+	if (length(tar) > IMPORT_TAR_MAX || length(tar) < 1024)
+		return false;
+	let offset = 0;
+	let entries = 0;
+	let payload = null;
+	while (offset + 512 <= length(tar)) {
+		let header = substr(tar, offset, 512);
+		let zero = true;
+		for (let i = 0; i < 512; i++) {
+			if (ord(header, i) != 0)
+				zero = false;
+		}
+		if (zero)
+			break;
+		let name = tar_field(header, 0, 100);
+		let prefix = tar_field(header, 345, 155);
+		let typeflag = substr(header, 156, 1);
+		let size_field = trim(tar_field(header, 124, 12));
+		if (prefix != '' || (typeflag != '0' && typeflag != '\x00'))
+			return false;
+		if (match(size_field, /^[0-7]+$/) == null)
+			return false;
+		let size = 0;
+		for (let i = 0; i < length(size_field); i++)
+			size = size * 8 + int(substr(size_field, i, 1));
+		let checksum_field = tar_field(header, 148, 8);
+		let stored = 0;
+		let digits_seen = false;
+		for (let i = 0; i < length(checksum_field); i++) {
+			let c = substr(checksum_field, i, 1);
+			if (c >= '0' && c <= '7') {
+				stored = stored * 8 + int(c);
+				digits_seen = true;
+			}
+			else if (digits_seen) {
+				break;
+			}
+		}
+		let sum = 0;
+		for (let i = 0; i < 512; i++)
+			sum += i >= 148 && i < 156 ? 32 : ord(header, i);
+		if (!digits_seen || sum != stored)
+			return false;
+		entries++;
+		if (entries != 1 || name != IMPORT_NAME || size < 1 || size > IMPORT_MAX)
+			return false;
+		if (offset + 512 + size > length(tar))
+			return false;
+		payload = substr(tar, offset + 512, size);
+		offset += 512 + int((size + 511) / 512) * 512;
+	}
+	if (entries != 1 || payload == null)
+		return false;
+	for (let i = offset; i < length(tar); i++) {
+		if (ord(tar, i) != 0)
+			return false;
+	}
+	return write_plain(RUN + '/import.in', payload);
+}
+
+function import_parse() {
+	let data = readfile(RUN + '/import.in');
+	if (data == null)
+		return null;
+	let fsize = length(data);
+	let lines = split(data, '\n');
+	if (length(lines) > 0 && lines[length(lines) - 1] == '')
+		pop(lines);
+	let now = time();
+	let today = today_str();
+	let slop = now + 172800;
+	let rank = 0;
+	let done = false;
+	let cfg = {};
+	let ncfg = 0;
+	let plans = [];
+	let plan_limits = {};
+	let seen_meta = false;
+	let meta_since = 0;
+	let meta_day = '';
+	let stat_done = {};
+	let stat_lines = [];
+	let quota_done = {};
+	let quota_lines = [];
+	let bytes = 0;
+	for (let nr = 0; nr < length(lines); nr++) {
+		let line = lines[nr];
+		bytes += length(line) + 1;
+		if (done)
+			return null;
+		if (length(line) > 400 || match(line, /^[ -~]+$/) == null)
+			return null;
+		let f = split(line, ',');
+		if (nr == 0) {
+			if (length(f) != 3 || f[0] != 'capmon-backup' || f[1] != '1' ||
+				match(f[2], /^[1-9][0-9]*$/) == null || length(f[2]) != 10 || +f[2] > slop)
+				return null;
+			continue;
+		}
+		let type = f[0];
+		let r = type == 'cfg' ? 1 : type == 'plan' ? 2 : type == 'meta' ? 3 :
+			type == 'stat' ? 4 : type == 'quota' ? 5 : type == 'end' ? 6 : 0;
+		if (r == 0 || r < rank)
+			return null;
+		rank = r;
+		if (type == 'cfg') {
+			if (length(f) != 3 || !b_cfg(f[1], f[2]) || cfg[f[1]] != null)
+				return null;
+			cfg[f[1]] = f[2];
+			ncfg++;
+		}
+		else if (type == 'plan') {
+			if ((length(f) != 6 && length(f) != 7) || !b_plan(f[1], f[2], f[3], f[4], f[5]) ||
+				(length(f) == 7 && !b_speed(f[6])) || plan_limits[f[1]] || length(plans) >= 128)
+				return null;
+			plan_limits[f[1]] = +f[3];
+			push(plans, {
+				mac: f[1], name: f[2], limit: +f[3], period: f[4], enabled: f[5],
+				speed: length(f) == 7 ? int(f[6]) : 0
+			});
+		}
+		else if (type == 'meta') {
+			if (seen_meta || length(f) != 3 || !digits(f[1]) || length(f[1]) > 10 ||
+				+f[1] < 946684800 || +f[1] > slop || !valid_day(f[2]) ||
+				dayn(f[2]) > dayn(today) + 2)
+				return null;
+			seen_meta = true;
+			meta_since = +f[1];
+			meta_day = f[2];
+		}
+		else if (type == 'stat') {
+			if (length(f) != 20 || length(stat_lines) >= 4096 || stat_done[f[1]] ||
+				!b_key(f[1], f[2]) || !b_ip(f[3]) || !b_name(f[4]) ||
+				!b_seen(f[9]) || +f[9] > slop)
+				return null;
+			for (let i = 5; i <= 19; i++) {
+				if (i != 9 && !b_ctr(f[i]))
+					return null;
+			}
+			stat_done[f[1]] = true;
+			let row = [f[1], f[2], f[3], f[4]];
+			for (let i = 5; i <= 19; i++)
+				push(row, num_str(f[i]));
+			push(stat_lines, join('\t', row));
+		}
+		else if (type == 'quota') {
+			if (length(f) != 4 || !plan_limits[f[1]] || quota_done[f[1]] ||
+				!b_ctr(f[2]) || +f[2] > plan_limits[f[1]] || !b_pkey(f[3]))
+				return null;
+			quota_done[f[1]] = true;
+			push(quota_lines, f[1] + '\t' + num_str(f[2]) + '\t' + f[3]);
+		}
+		else {
+			if (length(f) != 2 || !digits(f[1]) || length(f[1]) > 5 || int(f[1]) != nr)
+				return null;
+			done = true;
+		}
+	}
+	if (!done || ncfg != 7 || !seen_meta || bytes != fsize)
+		return null;
+	write_plain(RUN + '/stats.imp', length(stat_lines) ? join('\n', stat_lines) + '\n' : '');
+	write_plain(RUN + '/quota.imp', length(quota_lines) ? join('\n', quota_lines) + '\n' : '');
+	write_plain(RUN + '/meta.imp', num_str(meta_since) + '\n' + meta_day + '\n');
+	return { cfg: cfg, plans: plans };
+}
+
+function import_snapshot() {
+	let sections = cursor().get_all('capmon') || {};
+	let plans = {};
+	for (let name in sections) {
+		if (sections[name]['.type'] == 'plan' && match(name, /^[A-Za-z0-9_]+$/) != null)
+			plans[name] = sections[name];
+	}
+	let files = {};
+	for (let name in ['stats', 'quota', 'meta', 'pushed.stats', 'pushed.quota',
+		'restored', 'sync_ok', 'sync_try', 'sync_err'])
+		files[name] = readfile(RUN + '/' + name);
+	return { main: sections['main'] || null, plans: plans, files: files, token: readfile(TOKEN_FILE) };
+}
+
+function import_restore_section(c, name, section) {
+	c.set('capmon', name, section['.type'] || 'capmon');
+	for (let option in section) {
+		if (substr(option, 0, 1) == '.')
+			continue;
+		if (type(section[option]) == 'array') {
+			for (let value in section[option])
+				c.list_append('capmon', name, option, '' + value);
+		}
+		else {
+			c.set('capmon', name, option, '' + section[option]);
+		}
+	}
+}
+
+function import_rollback(snap) {
+	let c = cursor();
+	let current = [];
+	c.foreach('capmon', 'plan', function(sec) {
+		if (match(sec['.name'] || '', /^[A-Za-z0-9_]+$/) != null)
+			push(current, sec['.name']);
+	});
+	for (let name in current)
+		c.delete('capmon', name);
+	c.delete('capmon', 'main');
+	if (snap.main)
+		import_restore_section(c, 'main', snap.main);
+	for (let name in snap.plans)
+		import_restore_section(c, name, snap.plans[name]);
+	commit_cursor(c);
+	for (let name in snap.files) {
+		if (snap.files[name] == null)
+			unlink(RUN + '/' + name);
+		else
+			write_atomic(RUN + '/' + name, snap.files[name]);
+	}
+	if (snap.token == null) {
+		unlink(TOKEN_FILE);
+	}
+	else if (write_plain(TOKEN_FILE, snap.token)) {
+		chmod(TOKEN_FILE, 384);
+	}
+	load_plans();
+}
+
+function remove_checked(path) {
+	unlink(path);
+	return lstat(path) == null;
+}
+
+function import_apply() {
+	init_state();
+	if (need_restore())
+		return 9;
+	let old_url = cfg_get('main', 'server_url');
+	let old_pin = cfg_get('main', 'server_pin');
+	let old_id = cfg_get('main', 'router_id');
+	let parsed = import_parse();
+	if (!parsed)
+		return 15;
+	let staged = {
+		stats: readfile(RUN + '/stats.imp'),
+		quota: readfile(RUN + '/quota.imp'),
+		meta: readfile(RUN + '/meta.imp')
+	};
+	if (staged.stats == null || staged.quota == null || staged.meta == null)
+		return 11;
+	let cfg = parsed.cfg;
+	let changed = cfg.server_url != old_url || cfg.router_id != old_id || cfg.server_pin != old_pin;
+	let enabled = changed || cfg.server_url == '' ? '0' : cfg.server_enabled;
+	let snap = import_snapshot();
+	let c = cursor();
+	let old_sections = [];
+	c.foreach('capmon', 'plan', function(sec) {
+		if (match(sec['.name'] || '', /^[A-Za-z0-9_]+$/) != null)
+			push(old_sections, sec['.name']);
+	});
+	for (let section in old_sections)
+		c.delete('capmon', section);
+	c.set('capmon', 'main', 'capmon');
+	c.delete('capmon', 'main', 'extra_dev');
+	c.set('capmon', 'main', 'interval', num_str(cfg.interval));
+	c.set('capmon', 'main', 'count_router', cfg.count_router);
+	c.set('capmon', 'main', 'server_url', cfg.server_url);
+	c.set('capmon', 'main', 'server_pin', cfg.server_pin);
+	c.set('capmon', 'main', 'router_id', cfg.router_id);
+	c.set('capmon', 'main', 'server_enabled', enabled);
+	if (cfg.extra_dev != '')
+		c.set('capmon', 'main', 'extra_dev', cfg.extra_dev);
+	for (let plan in parsed.plans) {
+		let section = plan_sec(plan.mac);
+		c.set('capmon', section, 'plan');
+		c.set('capmon', section, 'mac', plan.mac);
+		c.set('capmon', section, 'name', plan.name);
+		c.set('capmon', section, 'limit', num_str(plan.limit));
+		c.set('capmon', section, 'period', plan.period);
+		c.set('capmon', section, 'enabled', plan.enabled);
+		if (plan.speed > 0)
+			c.set('capmon', section, 'speed', '' + plan.speed);
+	}
+	if (!commit_cursor(c))
+		return 11;
+	let ok = write_atomic(RUN + '/stats', staged.stats) &&
+		write_atomic(RUN + '/quota', staged.quota) &&
+		write_atomic(RUN + '/meta', staged.meta);
+	if (ok && (old_url != cfg.server_url || old_pin != cfg.server_pin))
+		ok = remove_checked(TOKEN_FILE);
+	if (ok)
+		ok = remove_checked(RUN + '/pushed.stats') && remove_checked(RUN + '/pushed.quota');
+	if (ok && changed) {
+		ok = remove_checked(RUN + '/restored') && remove_checked(RUN + '/sync_ok') &&
+			remove_checked(RUN + '/sync_try') && remove_checked(RUN + '/sync_err');
+	}
+	if (!ok) {
+		import_rollback(snap);
+		return 11;
+	}
+	refresh_all();
+	sync_force();
+	return 0;
+}
+
+function cmd_import() {
+	if (app_off()) {
+		unlink(IMPORT);
+		return 12;
+	}
+	import_clean();
+	if (!rename(IMPORT, RUN + '/import.tgz'))
+		return 15;
+	let st = lstat(RUN + '/import.tgz');
+	if (!st || st.type != 'file') {
+		import_clean();
+		return 15;
+	}
+	let size = file_size(RUN + '/import.tgz');
+	if (size < 20 || size > IMPORT_TAR_MAX || !import_unpack()) {
+		import_clean();
+		return 15;
+	}
+	let rc = locked(import_apply);
+	import_clean();
+	if (rc == 0)
+		push_async();
+	return rc;
+}
+
+function cron_add() {
+	mkdir('/etc/crontabs', 493);
+	let data = readfile(CRON) || '';
+	if (index(data, CRON_CMD) >= 0)
+		return;
+	if (data != '' && substr(data, length(data) - 1) != '\n')
+		append_file(CRON, '\n');
+	append_file(CRON, '*/5 * * * * ' + CRON_CMD + '\n');
+}
+
+function cron_del() {
+	let data = readfile(CRON);
+	if (data == null || index(data, CRON_CMD) < 0)
+		return;
+	let lines = filter(split_lines(data), function(line) { return index(line, CRON_CMD) < 0; });
+	write_plain(RUN + '/cron.tmp', length(lines) ? join('\n', lines) + '\n' : '');
+	let tmp = readfile(RUN + '/cron.tmp') || '';
+	write_plain(CRON, tmp);
+	unlink(RUN + '/cron.tmp');
+}
+
+function acct_on() {
+	if (!access(ACCT, 'w'))
+		return;
+	if (!is_file(RUN + '/last') && (read_first(ACCT) || '') == '1') {
+		let uptime = split(readfile('/proc/uptime') || '0', ' ')[0];
+		let up = int(split(uptime, '.')[0]);
+		if (up > 300)
+			write_plain(RUN + '/baseline', '');
+	}
+	write_plain(ACCT, '1\n');
+}
+
+function start_locked() {
+	unlink(IMPORT);
+	unlink(RUN + '/import.in');
+	remove_tree(RUN + '/import.tgz');
+	acct_on();
+	migrate_token();
+	reload_all();
+	return 0;
+}
+
+function cmd_start() {
+	if (app_off())
+		return 0;
+	locked(start_locked);
+	cron_add();
+	if (run(['/etc/init.d/cron', 'enabled']) != 0)
+		run(['/etc/init.d/cron', 'enable']);
+	if (capture(['pidof', 'crond'], 256).code != 0)
+		run(['/etc/init.d/cron', 'start']);
+	if (need_restore())
+		spawn_bg(['/usr/sbin/capmon', 'retry']);
+	return 0;
+}
+
+function stop_locked() {
+	run(['nft', 'delete', 'table', 'inet', 'capmon']);
+	unlink(RUN + '/last');
+	unlink(RUN + '/block.nft');
+	return 0;
+}
+
+function cmd_stop() {
+	locked(sync_init);
+	if (load_server() && is_restored() && lock_acquire(NETLOCK, true)) {
+		SRV_MAXTIME = 4;
+		do_push();
+		lock_release(NETLOCK);
+	}
+	locked(stop_locked);
+	return 0;
+}
+
+function push_gap() {
+	let err = read_first(RUN + '/sync_err') || '';
+	return err == 'auth' || err == 'tls' ? PUSH_SLOW : PUSH_FAST;
+}
+
+function cmd_daemon() {
+	let next_push = 0;
+	let next_rebuild = 0;
+	while (true) {
+		let interval = cfg_get('main', 'interval');
+		interval = digits(interval) ? int(interval) : 10;
+		if (interval < 5 || interval > 60)
+			interval = 10;
+		if (!table_up() && !app_off() && time() >= next_rebuild) {
+			next_rebuild = time() + 60;
+			locked(reload_all);
+			if (!table_up())
+				log_msg('nft table missing, rebuild failed');
+		}
+		if (table_up()) {
+			locked(sync_init);
+			let now = time();
+			if (now >= next_push && load_server()) {
+				next_push = now + push_gap();
+				spawn_bg(['/usr/sbin/capmon', 'auto']);
+			}
+			if (ntfy_on())
+				spawn_bg(['/usr/sbin/capmon', 'notify']);
+		}
+		sleep(interval * 1000);
+	}
+}
+
+function cmd_auto() {
+	if (app_off())
+		return 0;
+	if (!lock_acquire(NETLOCK, true))
+		return 0;
+	locked(init_state);
+	if (do_restore() == 0)
+		do_push();
+	lock_release(NETLOCK);
+	return 0;
+}
+
+function cmd_cron() {
+	if (app_off() || !table_up())
+		return 0;
+	offload_mark();
+	locked(sync_init);
+	if (!load_server())
+		return 0;
+	if (!lock_acquire(NETLOCK, true))
+		return 0;
+	if (do_restore() == 0)
+		do_push();
+	lock_release(NETLOCK);
+	return 0;
+}
+
+function cmd_retry() {
+	if (app_off())
+		return 0;
+	let pid = read_first(RUN + '/retry.pid') || '';
+	if (digits(pid) && stat('/proc/' + pid))
+		return 0;
+	write_plain(RUN + '/retry.pid', getpid() + '\n');
+	for (let i = 0; i < 40; i++) {
+		let rc = 0;
+		if (load_server()) {
+			locked(init_state);
+			lock_acquire(NETLOCK, false);
+			rc = do_restore();
+			if (rc == 0)
+				do_push();
+			lock_release(NETLOCK);
+		}
+		if (rc in [0, 3, 5, 13, 14])
+			break;
+		sleep(15000);
+	}
+	unlink(RUN + '/retry.pid');
+	return 0;
+}
+
+function cmd_push() {
+	if (app_off())
+		return 0;
+	locked(init_state);
+	lock_acquire(NETLOCK, false);
+	do_push();
+	lock_release(NETLOCK);
+	return 0;
+}
+
+function cmd_syncnow() {
+	if (app_off())
+		return 12;
+	locked(sync_init);
+	let rc = 0;
+	if (load_server()) {
+		lock_acquire(NETLOCK, false);
+		rc = do_restore();
+		if (rc == 0)
+			rc = do_push();
+		lock_release(NETLOCK);
+	}
+	else {
+		rc = url_blocked() ? 14 : 3;
+	}
+	return rc;
+}
+
+function cmd_bind() {
+	if (!mkdir(RUN + '/bind.pending', 448))
+		return 0;
+	sleep(2000);
+	rmdir(RUN + '/bind.pending');
+	if (app_off())
+		return 0;
+	locked(sync_force);
+	return 0;
+}
+
+function cmd_reset() {
+	if (app_off())
+		return 12;
+	lock_acquire(LOCK, false);
+	init_state();
+	if (need_restore()) {
+		lock_release(LOCK);
+		return 9;
+	}
+	let keep = is_restored();
+	remove_tree(RUN);
+	ensure_run();
+	if (keep)
+		write_plain(RUN + '/restored', '');
+	write_plain(RUN + '/baseline', '');
+	init_state();
+	if (table_up()) {
+		do_refresh();
+		do_sync('force');
+	}
+	lock_release(LOCK);
+	push_async();
+	return 0;
+}
+
+function cmd_qreset(mac) {
+	if (!valid_mac(mac))
+		return 1;
+	if (app_off())
+		return 12;
+	lock_acquire(LOCK, false);
+	init_state();
+	if (need_restore()) {
+		lock_release(LOCK);
+		return 9;
+	}
+	do_sync('force');
+	let lines = [];
+	for (let row in read_tsv(RUN + '/quota')) {
+		if (row[0] == mac && length(row) >= 2)
+			row[1] = '0';
+		push(lines, join('\t', row));
+	}
+	write_plain(RUN + '/quota.tmp', length(lines) ? join('\n', lines) + '\n' : '');
+	rename(RUN + '/quota.tmp', RUN + '/quota');
+	if (table_up())
+		do_sync('force');
+	lock_release(LOCK);
+	push_async();
+	return 0;
+}
+
+function cmd_plan_set(mac, name, limit, period, enabled, speed) {
+	if (!valid_mac(mac) || !valid_limit(limit))
+		return 1;
+	if (speed != '' && speed != '0' && !valid_speed(speed))
+		return 1;
+	if (period != 'none' && period != 'daily' && period != 'weekly' && period != 'monthly')
+		return 1;
+	if (enabled != '0' && enabled != '1')
+		return 1;
+	name = clean_chars(name, /[^A-Za-z0-9 ._-]/g, 32);
+	lock_acquire(LOCK, false);
+	init_state();
+	load_plans();
+	let count = 0;
+	for (let row in read_tsv(RUN + '/plans')) {
+		if (row[0] != mac)
+			count++;
+	}
+	if (count >= MAX_PLANS) {
+		lock_release(LOCK);
+		return 10;
+	}
+	let section = plan_sec(mac);
+	let c = cursor();
+	c.set('capmon', section, 'plan');
+	c.set('capmon', section, 'mac', mac);
+	c.set('capmon', section, 'name', name);
+	c.set('capmon', section, 'limit', limit);
+	c.set('capmon', section, 'period', period);
+	c.set('capmon', section, 'enabled', enabled);
+	if (speed == '0')
+		c.delete('capmon', section, 'speed');
+	else if (speed != '')
+		c.set('capmon', section, 'speed', speed);
+	if (!save_plans(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	if (table_up())
+		do_sync('force');
+	lock_release(LOCK);
+	push_async();
+	return 0;
+}
+
+function cmd_plan_del(mac) {
+	if (!valid_mac(mac))
+		return 1;
+	lock_acquire(LOCK, false);
+	init_state();
+	let c = cursor();
+	c.delete('capmon', plan_sec(mac));
+	if (!save_plans(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	if (table_up())
+		do_sync('force');
+	lock_release(LOCK);
+	push_async();
+	return 0;
+}
+
+function cmd_server_get() {
+	let url = clean_chars(cfg_get('main', 'server_url'), /[^A-Za-z0-9.:\/_-]/g, 0);
+	let pin = clean_chars(cfg_get('main', 'server_pin'), /[^A-Za-z0-9+\/=]/g, 0);
+	let id = clean_chars(cfg_get('main', 'router_id'), /[^A-Za-z0-9_-]/g, 0);
+	let default_id = clean_chars(cfg_get_opt('system', '@system[0]', 'hostname'), /[^A-Za-z0-9_-]/g, 32);
+	print(sprintf('%J', {
+		url: url, pin: pin, router_id: id, default_id: default_id,
+		token_set: read_token() != '', enabled: !server_off()
+	}) + '\n');
+	return 0;
+}
+
+function cmd_server_enable(enabled) {
+	if (enabled != '0' && enabled != '1')
+		return 1;
+	if (enabled == '1' && app_off())
+		return 12;
+	lock_acquire(LOCK, false);
+	let c = cursor();
+	c.set('capmon', 'main', 'capmon');
+	c.set('capmon', 'main', 'server_enabled', enabled);
+	if (!commit_cursor(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	if (enabled == '1')
+		unlink(RUN + '/sync_err');
+	lock_release(LOCK);
+	return 0;
+}
+
+function cmd_app_enable(enabled) {
+	if (enabled != '0' && enabled != '1')
+		return 1;
+	if (enabled == '1') {
+		if (!app_off() && table_up())
+			return 0;
+		lock_acquire(LOCK, false);
+		let c = cursor();
+		c.set('capmon', 'main', 'capmon');
+		c.set('capmon', 'main', 'enabled', '1');
+		if (cfg_get('main', 'server_resume') == '1') {
+			c.set('capmon', 'main', 'server_enabled', '1');
+			c.delete('capmon', 'main', 'server_resume');
+		}
+		if (!commit_cursor(c)) {
+			lock_release(LOCK);
+			return 11;
+		}
+		unlink(RUN + '/sync_err');
+		lock_release(LOCK);
+		run(['/etc/init.d/capmon', 'enable']);
+		run(['/etc/init.d/capmon', 'start']);
+		return 0;
+	}
+	if (app_off() && !table_up())
+		return 0;
+	lock_acquire(LOCK, false);
+	let c = cursor();
+	c.set('capmon', 'main', 'capmon');
+	c.set('capmon', 'main', 'enabled', '0');
+	if (!commit_cursor(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	lock_release(LOCK);
+	run(['/etc/init.d/capmon', 'stop']);
+	lock_acquire(LOCK, false);
+	cron_del();
+	unlink(RUN + '/last');
+	unlink(RUN + '/baseline');
+	unlink(RUN + '/kill.list');
+	c = cursor();
+	if (cfg_get('main', 'server_enabled') == '1') {
+		c.set('capmon', 'main', 'server_resume', '1');
+		c.set('capmon', 'main', 'server_enabled', '0');
+	}
+	let rc = commit_cursor(c) ? 0 : 11;
+	lock_release(LOCK);
+	run(['/etc/init.d/capmon', 'disable']);
+	return rc;
+}
+
+function cmd_server_set(url, id, pin) {
+	let token = getenv('CAPMON_TOKEN');
+	if (token == null) {
+		let stdin = fdopen(0, 'r');
+		token = stdin ? trim(stdin.read('all') || '') : '';
+	}
+	if (substr(url, length(url) - 1) == '/')
+		url = substr(url, 0, length(url) - 1);
+	if (pin != '' && index(pin, 'sha256//') != 0)
+		pin = 'sha256//' + pin;
+	if (url != '' && !valid_url(url))
+		return 1;
+	if (token != '' && !valid_token(token))
+		return 1;
+	if (id != '' && !valid_id(id))
+		return 1;
+	if (pin != '' && !valid_pin(pin))
+		return 1;
+	lock_acquire(LOCK, false);
+	let old_url = cfg_get('main', 'server_url');
+	let old_id = cfg_get('main', 'router_id');
+	let old_pin = cfg_get('main', 'server_pin');
+	if (url != '' && token == '' && read_token() == '') {
+		lock_release(LOCK);
+		return 1;
+	}
+	if (url != '' && token == '' && (old_url != url || old_pin != pin)) {
+		lock_release(LOCK);
+		return 16;
+	}
+	let c = cursor();
+	c.set('capmon', 'main', 'capmon');
+	c.set('capmon', 'main', 'server_url', url);
+	c.set('capmon', 'main', 'router_id', id);
+	c.set('capmon', 'main', 'server_pin', pin);
+	c.delete('capmon', 'main', 'token');
+	if (token != '')
+		write_token(token);
+	if (url == '')
+		unlink(TOKEN_FILE);
+	if (!commit_cursor(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	if (old_url != url || old_id != id) {
+		unlink(RUN + '/restored');
+		unlink(RUN + '/sync_ok');
+		unlink(RUN + '/sync_try');
+		unlink(RUN + '/sync_err');
+	}
+	lock_release(LOCK);
+	return 0;
+}
+
+function cmd_notify() {
+	if (app_off() || !ntfy_on() || !load_ntfy())
+		return 0;
+	if (load_server() && !is_restored())
+		return 0;
+	if (!lock_acquire(NTFYLOCK, true))
+		return 0;
+	ntfy_scan();
+	lock_release(NTFYLOCK);
+	return 0;
+}
+
+function cmd_ntfy_get() {
+	let url = clean_chars(cfg_get('ntfy', 'server'), /[^A-Za-z0-9.:\/_-]/g, 0);
+	let topic = clean_chars(cfg_get('ntfy', 'topic'), /[^A-Za-z0-9_-]/g, 0);
+	if (url == '')
+		url = NTFY_DEFAULT_URL;
+	print(sprintf('%J', { url: url, topic: topic, enabled: ntfy_on() }) + '\n');
+	return 0;
+}
+
+function cmd_ntfy_enable(enabled) {
+	if (enabled != '0' && enabled != '1')
+		return 1;
+	if (enabled == '1' && app_off())
+		return 12;
+	lock_acquire(LOCK, false);
+	let c = cursor();
+	c.set('capmon', 'ntfy', 'ntfy');
+	if (enabled == '1' && !valid_topic(cfg_get('ntfy', 'topic'))) {
+		let topic = gen_topic();
+		if (!topic) {
+			lock_release(LOCK);
+			return 11;
+		}
+		c.set('capmon', 'ntfy', 'topic', topic);
+	}
+	c.set('capmon', 'ntfy', 'enabled', enabled);
+	if (!commit_cursor(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	unlink(RUN + '/ntfy.fail');
+	lock_release(LOCK);
+	return 0;
+}
+
+function cmd_ntfy_reset() {
+	if (!ntfy_on())
+		return 1;
+	lock_acquire(LOCK, false);
+	let topic = gen_topic();
+	if (!topic) {
+		lock_release(LOCK);
+		return 11;
+	}
+	let c = cursor();
+	c.set('capmon', 'ntfy', 'ntfy');
+	c.set('capmon', 'ntfy', 'topic', topic);
+	if (!commit_cursor(c)) {
+		lock_release(LOCK);
+		return 11;
+	}
+	unlink(RUN + '/ntfy.fail');
+	lock_release(LOCK);
+	return 0;
+}
+
+function update_current_version(pkg_mgr) {
+	let out = '';
+	if (pkg_mgr == 'apk')
+		out = capture(['apk', 'list', '--installed', UPDATE_PKG], 4096).out;
+	else
+		out = capture(['opkg', 'list-installed', UPDATE_PKG], 4096).out;
+	for (let line in split_lines(out)) {
+		let m = pkg_mgr == 'apk' ?
+			match(line, /^luci-app-capmon-([0-9][0-9.]*)/) :
+			match(line, /^luci-app-capmon[ \t]*-[ \t]*([0-9][0-9.]*)/);
+		if (m)
+			return m[1];
+	}
+	return '';
+}
+
+function update_fetch() {
+	return capture(['curl', '-q', '-sS', '--fail', '--connect-timeout', '5',
+		'--max-time', '15', '--max-filesize', '' + UPDATE_MAX_BYTES,
+		'--proto', '=https', '--tlsv1.2',
+		'-H', 'Accept: application/vnd.github+json',
+		'-A', 'OpenWrt-LuCI-Updater/1.0',
+		'--url', 'https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest'],
+		UPDATE_MAX_BYTES).out;
+}
+
+function update_fetch_cached() {
+	let now = time();
+	let cached = readfile(UPDATE_CACHE);
+	if (cached != null) {
+		let nl = index(cached, '\n');
+		let ts = nl >= 0 ? substr(cached, 0, nl) : cached;
+		let body = nl >= 0 ? substr(cached, nl + 1, UPDATE_MAX_BYTES) : '';
+		let stamp = digits(ts) ? int(ts) : 0;
+		let age = now - stamp;
+		if (age >= 0) {
+			if (body != '' && age < UPDATE_TTL)
+				return body;
+			if (body == '' && age < UPDATE_FAIL_TTL)
+				return '';
+		}
+	}
+	let body = update_fetch();
+	ensure_run();
+	write_atomic(UPDATE_CACHE, now + '\n' + body);
+	return body;
+}
+
+function is_release_url(url) {
+	let prefix = 'https://github.com/' + UPDATE_REPO + '/releases/download/';
+	if (index(url, prefix) != 0 || length(url) <= length(prefix))
+		return false;
+	return index(url, '..') < 0 && match(url, /^[A-Za-z0-9._~:\/%+@=-]+$/) != null;
+}
+
+function cmd_check_update() {
+	let pkg_mgr = which('apk') ? 'apk' : 'opkg';
+	let current = update_current_version(pkg_mgr);
+	current = split(current, '-')[0];
+	if (substr(current, length(current) - 1) == '.')
+		current = substr(current, 0, length(current) - 1);
+	if (current == '')
+		current = 'unknown';
+	let fail = function(error) {
+		print(sprintf('%J', {
+			error: error, update_available: false,
+			current_version: current, pkg_manager: pkg_mgr
+		}) + '\n');
+		return 0;
+	};
+	if (match(UPDATE_REPO, /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/) == null)
+		return fail('repo');
+	let raw = update_fetch_cached();
+	if (raw == '')
+		return fail('unreachable');
+	let release = null;
+	try {
+		release = json(raw);
+	}
+	catch (e) {
+		release = null;
+	}
+	if (type(release) != 'object')
+		return fail('parse');
+	let tag = type(release.tag_name) == 'string' ? substr(release.tag_name, 0, UPDATE_FIELD_MAX) : '';
+	if (tag == '' || match(tag, /^[A-Za-z0-9._+-]+$/) == null)
+		return fail('parse');
+	let name = type(release.name) == 'string' ? substr(release.name, 0, UPDATE_FIELD_MAX) : '';
+	let body = type(release.body) == 'string' ? substr(release.body, 0, UPDATE_BODY_MAX) : '';
+	if (name == '')
+		name = tag;
+	let assets = [];
+	let download_url = '';
+	let fallback_url = '';
+	let pkg_ext = pkg_mgr == 'apk' ? 'apk' : 'ipk';
+	if (type(release.assets) == 'array') {
+		for (let asset in release.assets) {
+			let url = type(asset) == 'object' && type(asset.browser_download_url) == 'string' ?
+				asset.browser_download_url : '';
+			if (url == '' || !is_release_url(url))
+				continue;
+			push(assets, url);
+			if (download_url == '' && substr(url, length(url) - length(pkg_ext)) == pkg_ext &&
+				index(substr(url, 0, length(url) - length(pkg_ext)), '.') >= 0)
+				download_url = url;
+			if (fallback_url == '' && (substr(url, length(url) - 4) == '.ipk' ||
+				substr(url, length(url) - 4) == '.apk'))
+				fallback_url = url;
+		}
+	}
+	if (download_url == '')
+		download_url = fallback_url;
+	let latest_clean = replace(replace(tag, /^[vV]/, ''), /[ \t]/g, '');
+	let current_clean = replace(replace(current, /^[vV]/, ''), /[ \t]/g, '');
+	print(sprintf('%J', {
+		current_version: current,
+		latest_version: tag,
+		release_title: name,
+		release_notes: body,
+		assets: assets,
+		download_url: download_url,
+		update_available: split(latest_clean, '-')[0] != split(current_clean, '-')[0],
+		pkg_manager: pkg_mgr
+	}) + '\n');
+	return 0;
+}
+
+function main() {
+	ensure_run();
+	let cmd = ARGV[0] || '';
+	if (cmd == 'start') {
+		cmd_start();
+		return 0;
+	}
+	if (cmd == 'daemon') {
+		cmd_daemon();
+		return 0;
+	}
+	if (cmd == 'stop') {
+		cmd_stop();
+		return 0;
+	}
+	if (cmd == 'apply') {
+		locked(sync_force);
+		return 0;
+	}
+	if (cmd == 'refresh') {
+		if (!app_off())
+			locked(refresh_all);
+		return 0;
+	}
+	if (cmd == 'cron') {
+		cmd_cron();
+		return 0;
+	}
+	if (cmd == 'auto') {
+		cmd_auto();
+		return 0;
+	}
+	if (cmd == 'retry') {
+		cmd_retry();
+		return 0;
+	}
+	if (cmd == 'push') {
+		cmd_push();
+		return 0;
+	}
+	if (cmd == 'syncnow')
+		return cmd_syncnow();
+	if (cmd == 'bind') {
+		cmd_bind();
+		return 0;
+	}
+	if (cmd == 'json')
+		return cmd_json();
+	if (cmd == 'export')
+		return cmd_export();
+	if (cmd == 'export-json')
+		return cmd_export_json();
+	if (cmd == 'import')
+		return cmd_import();
+	if (cmd == 'reset')
+		return cmd_reset();
+	if (cmd == 'qreset')
+		return cmd_qreset(ARGV[1] || '');
+	if (cmd == 'plan-set')
+		return cmd_plan_set(ARGV[1] || '', ARGV[2] || '', ARGV[3] || '', ARGV[4] || '', ARGV[5] || '', ARGV[6] || '');
+	if (cmd == 'plan-del')
+		return cmd_plan_del(ARGV[1] || '');
+	if (cmd == 'server-get')
+		return cmd_server_get();
+	if (cmd == 'server-set')
+		return cmd_server_set(ARGV[1] || '', ARGV[2] || '', ARGV[3] || '');
+	if (cmd == 'server-enable')
+		return cmd_server_enable(ARGV[1] || '');
+	if (cmd == 'notify') {
+		cmd_notify();
+		return 0;
+	}
+	if (cmd == 'ntfy-get')
+		return cmd_ntfy_get();
+	if (cmd == 'ntfy-enable')
+		return cmd_ntfy_enable(ARGV[1] || '');
+	if (cmd == 'ntfy-reset')
+		return cmd_ntfy_reset();
+	if (cmd == 'app-enable')
+		return cmd_app_enable(ARGV[1] || '');
+	if (cmd == 'check-update')
+		return cmd_check_update();
+	warn('usage: capmon start|stop|daemon|apply|refresh|cron|auto|retry|push|syncnow|bind|json|reset|qreset|plan-set|plan-del|server-get|server-set|server-enable|app-enable|ntfy-get|ntfy-enable|ntfy-reset|notify|export|import\n');
+	return 1;
+}
+
+exit(main());
