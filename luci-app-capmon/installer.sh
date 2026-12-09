@@ -30,8 +30,7 @@ RELEASE=$(wget -qO- "$REPO_API" 2>/dev/null)
 
 download_asset() {
 	ext="$1"
-	var="${2:-PKG_FILE}"
-	url=$(printf '%s' "$RELEASE" | jsonfilter -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E "\\.$ext\$" | head -n 1)
+	url=$(printf '%s' "$RELEASE" | grep -o '"browser_download_url": *"[^"]*"' | sed -e 's/^"browser_download_url": *"//' -e 's/"$//' | grep -E "\\.$ext\$" | head -n 1)
 
 	[ -n "$url" ] || fail "No .${ext} file found in the latest release!"
 
@@ -43,7 +42,7 @@ download_asset() {
 	dest="$TMP_DIR/luci-app-capmon.$ext"
 	echo "Downloading: $url"
 	wget -O "$dest" "$url" && [ -s "$dest" ] || fail "Download failed!"
-	eval "$var=\$dest"
+	PKG_FILE="$dest"
 }
 
 if command -v apk >/dev/null 2>&1; then
@@ -65,7 +64,10 @@ else
 	fail "Neither apk nor opkg found!"
 fi
 
-chmod 0755 /usr/libexec/rpcd/capmon 2>/dev/null
+rm -f /usr/libexec/rpcd/capmon
+rm -rf /usr/libexec/capmon
+rm -f /www/luci-static/resources/capmon/svg/awk.svg /www/luci-static/resources/capmon/svg/shell.svg
+chmod 0755 /usr/sbin/capmon 2>/dev/null
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
 rm -rf /tmp/luci-modulecache/ 2>/dev/null
 [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart 2>/dev/null
