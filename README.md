@@ -5,9 +5,9 @@
 </p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-blue">
-  <img alt="Platform" src="https://img.shields.io/badge/OpenWrt-24.10%20%7C%2025.12-blue?style=flat-square)](https://openwrt.org)">  
-  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-green">
+  <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
+  <a href="https://openwrt.org"><img alt="OpenWrt" src="https://img.shields.io/badge/OpenWrt-24.10%20%7C%2025.12-blue"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
 </p>
 
 <p align="center">
@@ -46,10 +46,14 @@ The desktop app is only a viewer with a few extras. The python server does all t
 
 <table>
   <tr>
-    <td><img src="assets/screenshots/statistics.png" alt="Access Control"></td>
-    <td><img src="assets/screenshots/acl.png" alt="App Settings"></td>
+    <td><img src="assets/screenshots/statistics.png" alt="Statistics"></td>
+    <td><img src="assets/screenshots/acl.png" alt="Access Control"></td>
   </tr>
 </table>
+
+<p>
+  User Interface by <a href="https://github.com/fullband7/openwrt-theme-foxhound">FoxHound Theme</a>
+</p>
 
 ## How it works
 
