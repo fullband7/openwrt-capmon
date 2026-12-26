@@ -80,15 +80,15 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=083b2d154e92c89a7efa70feacc3574d">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=cc3ce0fa326850acc8ab2cc29ae44689">
 
 <h2 name="content">{{ entityencode(_('App Settings')) }}</h2>
 
 {% include('capmon/root', { labels }) %}
 
-<script src="{{ resource }}/capmon/common.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
-<script src="{{ resource }}/capmon/backup.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
-<script src="{{ resource }}/capmon/ntfy.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
-<script src="{{ resource }}/capmon/settings.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
+<script src="{{ resource }}/capmon/common.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
+<script src="{{ resource }}/capmon/backup.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
+<script src="{{ resource }}/capmon/ntfy.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
+<script src="{{ resource }}/capmon/settings.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
 
 {% include('footer') %}

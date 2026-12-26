@@ -38,7 +38,7 @@
 		r_daily: _('Every day'),
 		r_weekly: _('Every week'),
 		r_monthly: _('Every month'),
-		enabled: _('Plan enabled'),
+		enabled: _('Plan Enabled'),
 		edit: _('Edit'),
 		delete: _('Delete'),
 		enable: _('Enable'),
@@ -64,13 +64,13 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=083b2d154e92c89a7efa70feacc3574d">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=cc3ce0fa326850acc8ab2cc29ae44689">
 
 <h2 name="content">{{ entityencode(_('Quota ACL')) }}</h2>
 
 {% include('capmon/root', { labels }) %}
 
-<script src="{{ resource }}/capmon/common.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
-<script src="{{ resource }}/capmon/acl.js?v=083b2d154e92c89a7efa70feacc3574d"></script>
+<script src="{{ resource }}/capmon/common.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
+<script src="{{ resource }}/capmon/acl.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
 
 {% include('footer') %}
