@@ -152,7 +152,7 @@ The installer does everything for you :
 
 - Detects your OpenWrt version and picks the right package (`.apk` or `.ipk`)
 - Adds the CapMon public signing key to your router (`/etc/apk/keys/` on 25.12, `/etc/opkg/keys/` on 24.10). The key is built into `installer.sh`
-- Downloads the latest release and verifies its signature with that key before installing (on 24.10 it also downloads the `.ipk.sig` file)
+- Downloads the latest release and verifies its signature
 - Installs the package
 
 ## Connecting the router to the server
