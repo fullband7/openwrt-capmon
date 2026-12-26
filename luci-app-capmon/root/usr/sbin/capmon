@@ -37,6 +37,7 @@ const UPDATE_MAX_BYTES = 120000;
 const UPDATE_FIELD_MAX = 128;
 const UPDATE_BODY_MAX = 10000;
 const UPDATE_CACHE = RUN + '/update.cache';
+const UPDATE_RECORD = TOKEN_DIR + '/release';
 const UPDATE_TTL = 600;
 const UPDATE_FAIL_TTL = 30;
 
@@ -3337,19 +3338,43 @@ function cmd_ntfy_reset() {
 }
 
 function update_current_version(pkg_mgr) {
-	let out = '';
-	if (pkg_mgr == 'apk')
-		out = capture(['apk', 'list', '--installed', UPDATE_PKG], 4096).out;
-	else
-		out = capture(['opkg', 'list-installed', UPDATE_PKG], 4096).out;
-	for (let line in split_lines(out)) {
+	let argv = pkg_mgr == 'apk' ?
+		['apk', 'list', '--installed', UPDATE_PKG] :
+		['opkg', 'list-installed', UPDATE_PKG];
+	for (let line in split_lines(capture(argv, 4096).out)) {
 		let m = pkg_mgr == 'apk' ?
-			match(line, /^luci-app-capmon-([0-9][0-9.]*)/) :
-			match(line, /^luci-app-capmon[ \t]*-[ \t]*([0-9][0-9.]*)/);
+			match(line, /^luci-app-capmon-([0-9]+(\.[0-9]+)*(-r[0-9]+)?)/) :
+			match(line, /^luci-app-capmon[ \t]*-[ \t]*([0-9]+(\.[0-9]+)*(-r?[0-9]+)?)/);
 		if (m)
 			return m[1];
 	}
 	return '';
+}
+
+function parse_version(s) {
+	let m = match(s, /^[vV]?([0-9]+(\.[0-9]+)*)(-r?([0-9]+))?$/);
+	if (!m)
+		return null;
+	return {
+		parts: map(split(m[1], '.'), function(p) { return int(p); }),
+		rel: m[4] ? int(m[4]) : null
+	};
+}
+
+function version_compare(a, b) {
+	for (let i = 0; i < length(a.parts) || i < length(b.parts); i++) {
+		let x = a.parts[i] || 0;
+		let y = b.parts[i] || 0;
+		if (x != y)
+			return x > y ? 1 : -1;
+	}
+	if (a.rel == null || b.rel == null || a.rel == b.rel)
+		return 0;
+	return a.rel > b.rel ? 1 : -1;
+}
+
+function valid_digest(s) {
+	return type(s) == 'string' && length(s) == 71 && match(s, /^sha256:[0-9a-f]+$/) != null;
 }
 
 function update_fetch() {
@@ -3391,12 +3416,60 @@ function is_release_url(url) {
 	return index(url, '..') < 0 && match(url, /^[A-Za-z0-9._~:\/%+@=-]+$/) != null;
 }
 
+function release_asset(list, pkg_mgr) {
+	let pattern = pkg_mgr == 'apk' ?
+		/^luci-app-capmon-([0-9]+(\.[0-9]+)*(-r[0-9]+)?)\.apk$/ :
+		/^luci-app-capmon_([0-9]+(\.[0-9]+)*(-r?[0-9]+)?)_all\.ipk$/;
+	let best = null;
+	for (let asset in list) {
+		let url = type(asset) == 'object' ? asset.browser_download_url : null;
+		if (type(url) != 'string' || !is_release_url(url) ||
+			(asset.state != null && asset.state != 'uploaded'))
+			continue;
+		let segments = split(url, '/');
+		let m = match(segments[length(segments) - 1], pattern);
+		if (!m)
+			continue;
+		let parsed = parse_version(m[1]);
+		if (!parsed || (best && version_compare(parsed, best.parsed) <= 0))
+			continue;
+		best = {
+			url: url,
+			version: m[1],
+			parsed: parsed,
+			digest: valid_digest(asset.digest) ? asset.digest : ''
+		};
+	}
+	return best;
+}
+
+function update_rebuilt(version, digest) {
+	if (digest == '')
+		return false;
+	let record = split(trim(readfile(UPDATE_RECORD, 256) || ''), ' ');
+	if (length(record) == 2 && record[0] == version && valid_digest(record[1]))
+		return record[1] != digest;
+	mkdir(TOKEN_DIR, 448);
+	write_atomic(UPDATE_RECORD, version + ' ' + digest + '\n');
+	return false;
+}
+
+function update_status(current, latest, asset) {
+	if (!current)
+		return 'unknown';
+	let order = version_compare(latest, current);
+	if (order < 0)
+		return 'ahead';
+	if (!asset)
+		return order > 0 ? 'no_package' : 'current';
+	if (order > 0)
+		return 'update';
+	return update_rebuilt(asset.version, asset.digest) ? 'rebuild' : 'current';
+}
+
 function cmd_check_update() {
 	let pkg_mgr = which('apk') ? 'apk' : 'opkg';
 	let current = update_current_version(pkg_mgr);
-	current = split(current, '-')[0];
-	if (substr(current, length(current) - 1) == '.')
-		current = substr(current, 0, length(current) - 1);
 	if (current == '')
 		current = 'unknown';
 	let fail = function(error) {
@@ -3427,37 +3500,27 @@ function cmd_check_update() {
 	let body = type(release.body) == 'string' ? substr(release.body, 0, UPDATE_BODY_MAX) : '';
 	if (name == '')
 		name = tag;
+	let list = type(release.assets) == 'array' ? release.assets : [];
 	let assets = [];
-	let download_url = '';
-	let fallback_url = '';
-	let pkg_ext = pkg_mgr == 'apk' ? 'apk' : 'ipk';
-	if (type(release.assets) == 'array') {
-		for (let asset in release.assets) {
-			let url = type(asset) == 'object' && type(asset.browser_download_url) == 'string' ?
-				asset.browser_download_url : '';
-			if (url == '' || !is_release_url(url))
-				continue;
+	for (let asset in list) {
+		let url = type(asset) == 'object' ? asset.browser_download_url : null;
+		if (type(url) == 'string' && is_release_url(url))
 			push(assets, url);
-			if (download_url == '' && substr(url, length(url) - length(pkg_ext)) == pkg_ext &&
-				index(substr(url, 0, length(url) - length(pkg_ext)), '.') >= 0)
-				download_url = url;
-			if (fallback_url == '' && (substr(url, length(url) - 4) == '.ipk' ||
-				substr(url, length(url) - 4) == '.apk'))
-				fallback_url = url;
-		}
 	}
-	if (download_url == '')
-		download_url = fallback_url;
-	let latest_clean = replace(replace(tag, /^[vV]/, ''), /[ \t]/g, '');
-	let current_clean = replace(replace(current, /^[vV]/, ''), /[ \t]/g, '');
+	let asset = release_asset(list, pkg_mgr);
+	let latest = asset ? asset.parsed : parse_version(tag);
+	if (!latest)
+		return fail('parse');
+	let status = update_status(parse_version(current), latest, asset);
 	print(sprintf('%J', {
 		current_version: current,
-		latest_version: tag,
+		latest_version: asset ? asset.version : tag,
 		release_title: name,
 		release_notes: body,
 		assets: assets,
-		download_url: download_url,
-		update_available: split(latest_clean, '-')[0] != split(current_clean, '-')[0],
+		download_url: asset ? asset.url : '',
+		status: status,
+		update_available: status == 'update' || status == 'rebuild',
 		pkg_manager: pkg_mgr
 	}) + '\n');
 	return 0;

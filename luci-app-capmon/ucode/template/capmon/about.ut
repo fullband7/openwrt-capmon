@@ -14,6 +14,14 @@
 		up_sub: _('A new version is available. Use the command below to install it.'),
 		ok_title: _('Application is Up to Date!'),
 		ok_sub: _('No New Version Found.'),
+		rebuild_title: _('Rebuilt Package Available'),
+		rebuild_sub: _('This version was published again with different content. Use the command below to reinstall it.'),
+		ahead_title: _('Installed Version is Newer'),
+		ahead_sub: _('The latest release is older than the installed version.'),
+		no_package_title: _('Package Not Published Yet'),
+		no_package_sub: _('A newer release exists, but it has no package for this router.'),
+		unknown_title: _('Version Check Unavailable'),
+		unknown_sub: _('The installed version could not be determined.'),
 		installed: _('Installed'),
 		latest: _('Latest'),
 		pkg: _('pkg'),
@@ -32,7 +40,7 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=cc3ce0fa326850acc8ab2cc29ae44689">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=227b81b6faa16a70b8f8e90ef4bcc72d">
 
 <h2 name="content">{{ entityencode(_('About')) }}</h2>
 
@@ -79,7 +87,7 @@
 	</div>
 </div>
 
-<script src="{{ resource }}/capmon/common.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
-<script src="{{ resource }}/capmon/about.js?v=cc3ce0fa326850acc8ab2cc29ae44689"></script>
+<script src="{{ resource }}/capmon/common.js?v=227b81b6faa16a70b8f8e90ef4bcc72d"></script>
+<script src="{{ resource }}/capmon/about.js?v=227b81b6faa16a70b8f8e90ef4bcc72d"></script>
 
 {% include('footer') %}

@@ -30,7 +30,7 @@ RELEASE=$(wget -qO- "$REPO_API" 2>/dev/null)
 
 download_asset() {
 	ext="$1"
-	url=$(printf '%s' "$RELEASE" | grep -o '"browser_download_url": *"[^"]*"' | sed -e 's/^"browser_download_url": *"//' -e 's/"$//' | grep -E "\\.$ext\$" | head -n 1)
+	url=$(printf '%s' "$RELEASE" | grep -o '"browser_download_url": *"[^"]*"' | sed -e 's/^"browser_download_url": *"//' -e 's/"$//' | grep -E "/luci-app-capmon[-_][A-Za-z0-9._-]*\\.$ext\$" | head -n 1)
 
 	[ -n "$url" ] || fail "No .${ext} file found in the latest release!"
 
@@ -39,9 +39,19 @@ download_asset() {
 		*) fail "The release file is not hosted in the official repository." ;;
 	esac
 
+	PKG_DIGEST=$(jsonfilter -s "$RELEASE" -e "@.assets[@.browser_download_url=\"$url\"].digest" 2>/dev/null)
+	[ -n "$PKG_DIGEST" ] || fail "The release does not provide a checksum for this file."
+
+	PKG_VERSION=${url##*/}
+	PKG_VERSION=${PKG_VERSION#luci-app-capmon?}
+	PKG_VERSION=${PKG_VERSION%.apk}
+	PKG_VERSION=${PKG_VERSION%_all.ipk}
+
 	dest="$TMP_DIR/luci-app-capmon.$ext"
 	echo "Downloading: $url"
 	wget -O "$dest" "$url" && [ -s "$dest" ] || fail "Download failed!"
+	sum=$(sha256sum "$dest") || fail "Cannot compute the checksum."
+	[ "sha256:${sum%% *}" = "$PKG_DIGEST" ] || fail "Checksum mismatch, the download is damaged or was replaced."
 	PKG_FILE="$dest"
 }
 
@@ -59,10 +69,13 @@ elif command -v opkg >/dev/null 2>&1; then
 	echo "Detected: opkg (OpenWrt 24.10)"
 
 	download_asset ipk
-	opkg install "$PKG_FILE" || fail "Package installation failed!"
+	opkg install --force-reinstall "$PKG_FILE" || fail "Package installation failed!"
 else
 	fail "Neither apk nor opkg found!"
 fi
+
+(umask 077 && mkdir -p /etc/capmon && printf '%s %s\n' "$PKG_VERSION" "$PKG_DIGEST" > /etc/capmon/release)
+rm -f /var/run/capmon/update.cache
 
 rm -f /usr/libexec/rpcd/capmon
 rm -rf /usr/libexec/capmon
