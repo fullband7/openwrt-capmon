@@ -91,7 +91,8 @@ luci-app-capmon/                 OpenWrt package (router side)
 
 | What | Where | Survives reboot |
 | --- | --- | --- |
-| Usage counters | RAM (`/var/run/capmon`) | No, restored from your server |
+| Usage counters (`_all` build) | RAM (`/var/run/capmon`) | No, restored from your server |
+| Usage counters (`_x86_64` build) | Device storage (`/usr/share/capmon`) | Yes |
 | Data plans and settings | Router configuration (`/etc/config/capmon`) | Yes |
 | Access token | `/etc/capmon/token` | Yes |
 
@@ -145,17 +146,31 @@ The minimize button sends the app to the system tray, so it keeps receiving data
 Connect to your router over SSH and run :
 
 ```sh
-wget -qO /tmp/capmon-installer.sh https://raw.githubusercontent.com/fullband7/openwrt-capmon/main/luci-app-capmon/installer.sh && sh /tmp/capmon-installer.sh; rm -f /tmp/capmon-installer.sh
+wget -qO /tmp/capmon-installer.sh https://raw.githubusercontent.com/fullband7/openwrt-capmon/main/installer.sh && sh /tmp/capmon-installer.sh; rm -f /tmp/capmon-installer.sh
 ```
 
 The installer does everything for you :
 
-- Detects your OpenWrt version and picks the right package (`.apk` or `.ipk`)
-- Adds the CapMon public signing key to your router (`/etc/apk/keys/` on 25.12, `/etc/opkg/keys/` on 24.10). The key is built into `installer.sh`
-- Downloads the latest release and verifies its signature
+- Detects your OpenWrt version (`.apk` or `.ipk`) and router architecture
+- Picks the right package : `x86_64` devices get the `_x86_64` build, all other routers get the `_all` build
+- Downloads the latest release and checks its SHA-256 checksum
+- On 25.12, adds the CapMon public signing key to `/etc/apk/keys/`, so `apk` also verifies the package signature
 - Installs the package
 
+#### x86_64 build (thin clients)
+
+The `_x86_64` package is made for people who run OpenWrt on a thin client or any other x86_64 machines.
+
+- **No server is needed.** You can skip the CapMon Server and Desktop app steps above.
+- Usage data is saved on the device storage (`/usr/share/capmon/`) instead of only in RAM, so it survives reboots and power cuts. Only the traffic since the last save may be lost.
+- The data is also kept during a firmware upgrade when you keep your settings.
+- You can still connect a CapMon Server if you want a second copy of your data or want to use the Desktop app.
+
+Because this build writes to storage regularly, it is meant for devices with an HDD/SSD. Routers with NAND flash use the `_all` build.
+
 ## Connecting the router to the server
+
+This part is required for the `_all` build to keep data across reboots. It is optional for the `_x86_64` build.
 
 1. In the router web page open **Services -> Quota Manager -> App Settings**.
 2. In the **Database Server** box, turn the server **Enabled**.

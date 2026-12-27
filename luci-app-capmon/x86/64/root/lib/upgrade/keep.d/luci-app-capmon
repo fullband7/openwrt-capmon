@@ -1,0 +1,6 @@
+/etc/capmon/
+/etc/config/capmon
+/usr/share/capmon/usage/
+/usr/share/capmon/acl/
+/usr/share/capmon/sync/
+/usr/share/capmon/notify/
