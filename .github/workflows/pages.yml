@@ -1,0 +1,134 @@
+name: Deploy Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "assets/feed/**"
+      - ".github/workflows/pages.yml"
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event_name == 'release' && 'trigger' || 'deploy' }}
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    name: Trigger Deploy
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run this workflow on the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+
+  build:
+    name: Build
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout feed
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            assets/feed
+
+      - name: Build the site
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -d assets/feed || { echo "::error::assets/feed not found"; exit 1; }
+
+          if grep -rqE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e '^untrusted comment: .*(private|secret) key' assets/feed; then
+            echo "::error::Private key found in assets/feed"
+            exit 1
+          fi
+
+          mkdir _site
+          cp -R assets/feed _site/feed
+          printf '%s\n' \
+            '<!doctype html>' \
+            '<meta charset="utf-8">' \
+            '<meta http-equiv="refresh" content="0; url=feed/">' \
+            '<title>CapMon Feed</title>' \
+            '<a href="feed/">Open the CapMon feed</a>' > _site/index.html
+
+          release="$RUNNER_TEMP/release"
+          gh release download --repo "$GITHUB_REPOSITORY" --dir "$release" --pattern '*.apk' --pattern '*.ipk'
+
+          for index in $(find _site/feed -name Packages); do
+            dir=$(dirname "$index")
+            if [ -f "$dir/Packages.gz" ]; then
+              gunzip -c "$dir/Packages.gz" | cmp - "$index"
+            fi
+            awk '$1 == "Filename:" { f = $2 } $1 == "SHA256sum:" { s = $2 } /^$/ { if (f) print s, f; f = s = "" } END { if (f) print s, f }' "$index" > "$RUNNER_TEMP/files"
+            while read -r sum file; do
+              [ -f "$release/${file##*/}" ] || { echo "::error::${file##*/} is not in the latest release"; exit 1; }
+              cp "$release/${file##*/}" "$dir/$file"
+              echo "$sum  $dir/$file" | sha256sum -c -
+            done < "$RUNNER_TEMP/files"
+          done
+
+          for index in $(find _site/feed -name packages.adb); do
+            dir=$(dirname "$index")
+            case "$index" in
+              */x86/64/apk/packages.adb)
+                for file in "$release"/*_x86_64.apk; do
+                  name=${file##*/}
+                  cp "$file" "$dir/${name%_x86_64.apk}.apk"
+                done
+                ;;
+              */all/apk/packages.adb)
+                for file in "$release"/*.apk; do
+                  case "$file" in
+                    *_x86_64.apk) ;;
+                    *) cp "$file" "$dir/" ;;
+                  esac
+                done
+                ;;
+              *)
+                echo "::error::Unknown feed: $index"
+                exit 1
+                ;;
+            esac
+            docker run --rm -v "$PWD/_site/feed:/feed:ro" alpine:3.23 sh -ec '
+              mkdir /tmp/keys /tmp/out
+              cp /feed/keys/*.pem /tmp/keys/
+              names=$(apk --allow-untrusted adbdump "/feed/$1" | sed -n "s/^  - name: //p")
+              test -n "$names"
+              apk --keys-dir /tmp/keys --repositories-file /dev/null --repository "/feed/$1" --no-cache fetch -o /tmp/out $names
+            ' sh "${index#_site/feed/}"
+          done
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
