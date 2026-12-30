@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-capmon
-PKG_VERSION:=1.7.7
-PKG_RELEASE:=8
+PKG_VERSION:=1.7.6
+PKG_RELEASE:=7
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=Capmon Quota Manager
 
