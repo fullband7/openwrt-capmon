@@ -146,7 +146,7 @@ The minimize button sends the app to the system tray, so it keeps receiving data
 Connect to your router over SSH and add the CapMon feed once :
 
 ```sh
-wget -qO /tmp/cp-feed.sh https://raw.githubusercontent.com/fullband7/luci-app-capmon/main/feed.sh && sh /tmp/cp-feed.sh; rm -f /tmp/cp-feed.sh
+wget -qO /tmp/cp-feed.sh https://raw.githubusercontent.com/fullband7/openwrt-capmon/main/feed.sh && sh /tmp/cp-feed.sh; rm -f /tmp/cp-feed.sh
 ```
 
 Then install the app :
