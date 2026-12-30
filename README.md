@@ -143,19 +143,20 @@ The minimize button sends the app to the system tray, so it keeps receiving data
 
 ### 3. Router : Quota Manager
 
-Connect to your router over SSH and run :
+Connect to your router over SSH and add the CapMon feed once :
 
 ```sh
-wget -qO /tmp/capmon-installer.sh https://raw.githubusercontent.com/fullband7/openwrt-capmon/main/installer.sh && sh /tmp/capmon-installer.sh; rm -f /tmp/capmon-installer.sh
+wget -qO /tmp/cp-feed.sh https://raw.githubusercontent.com/fullband7/luci-app-capmon/main/feed.sh && sh /tmp/cp-feed.sh; rm -f /tmp/cp-feed.sh
 ```
 
-The installer does everything for you :
+Then install the app :
 
-- Detects your OpenWrt version (`.apk` or `.ipk`) and router architecture
-- Picks the right package : `x86_64` devices get the `_x86_64` build, all other routers get the `_all` build
-- Downloads the latest release and checks its SHA-256 checksum
-- On 25.12, adds the CapMon public signing key to `/etc/apk/keys/`, so `apk` also verifies the package signature
-- Installs the package
+| OpenWrt | Install | Update |
+|---------|---------|--------|
+| 25.12   | `apk add luci-app-capmon` | `apk update && apk upgrade luci-app-capmon` |
+| 24.10   | `opkg install luci-app-capmon` | `opkg update && opkg upgrade luci-app-capmon` |
+
+The script detects your package manager, installs the matching public key and adds the feed, Visit the [Feed](https://fullband7.github.io/openwrt-capmon/assets/feed/) page for full instructions.
 
 #### x86_64 build (thin clients)
 
