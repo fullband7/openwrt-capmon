@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-capmon
-PKG_VERSION:=1.7.6
+PKG_VERSION:=1.7.7
 PKG_RELEASE:=8
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=Capmon Quota Manager
@@ -99,7 +99,6 @@ mkdir -p /etc/capmon && chmod 0700 /etc/capmon
 
 sysctl -e -p /etc/sysctl.d/90-capmon.conf >/dev/null 2>&1
 
-rm -f /etc/capmon/release /var/run/capmon/update.cache
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
 rm -rf /tmp/luci-modulecache/
 

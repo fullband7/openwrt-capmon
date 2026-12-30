@@ -3,7 +3,7 @@
 		"description": "Grant access to Quota Manager",
 		"read": {
 			"ubus": {
-				"capmon": [ "get", "server_get", "check_update" ],
+				"capmon": [ "get", "server_get" ],
 				"luci-rpc": [ "getHostHints" ]
 			}
 		},

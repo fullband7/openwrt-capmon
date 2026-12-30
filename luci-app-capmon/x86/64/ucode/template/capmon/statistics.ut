@@ -35,14 +35,14 @@
 	};
 %}
 
-<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=227b81b6faa16a70b8f8e90ef4bcc72d">
+<link rel="stylesheet" href="{{ resource }}/capmon/style.css?v=42232a6a2810a2a8507215c6d97a34bc">
 
 <h2 name="content">{{ entityencode(_('Data Usage Monitor')) }}</h2>
 <div class="cbi-map-descr">{{ entityencode(_('Monitor and manage the internet data usage of every client on your network.')) }}</div>
 
 {% include('capmon/root', { labels }) %}
 
-<script src="{{ resource }}/capmon/common.js?v=227b81b6faa16a70b8f8e90ef4bcc72d"></script>
-<script src="{{ resource }}/capmon/stats.js?v=227b81b6faa16a70b8f8e90ef4bcc72d"></script>
+<script src="{{ resource }}/capmon/common.js?v=42232a6a2810a2a8507215c6d97a34bc"></script>
+<script src="{{ resource }}/capmon/stats.js?v=42232a6a2810a2a8507215c6d97a34bc"></script>
 
 {% include('footer') %}

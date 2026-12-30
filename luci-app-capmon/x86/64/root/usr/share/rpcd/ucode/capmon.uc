@@ -201,11 +201,6 @@ return {
 			call: function(request) {
 				return map_rc(run_cli(['import']).code);
 			}
-		},
-		check_update: {
-			call: function(request) {
-				return json_reply(['check-update']);
-			}
 		}
 	}
 };
