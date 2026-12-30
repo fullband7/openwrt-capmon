@@ -1,0 +1,12 @@
+Package: luci-app-capmon
+Version: 1.7.7-r8
+Depends: libc, luci-base, rpcd, rpcd-mod-ucode, ucode, ucode-mod-fs, ucode-mod-uci, ucode-mod-ubus, firewall4, curl, ca-bundle, conntrack, cgi-io
+License: Apache-2.0
+Section: luci
+Architecture: all
+Installed-Size: 225280
+Filename: luci-app-capmon_1.7.7-r8_all.ipk
+Size: 53098
+SHA256sum: d38c2b99b8a41c4bedac5ff7a9b05c692b54e51dbf882b2cbab24cdcc6752746
+Description:  Advanced per-client quota for monitoring and managing internet upload and download traffic on LAN/Wi-Fi networks
+
