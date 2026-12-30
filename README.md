@@ -156,7 +156,7 @@ Then install the app :
 | 25.12   | `apk add luci-app-capmon` | `apk update && apk upgrade luci-app-capmon` |
 | 24.10   | `opkg install luci-app-capmon` | `opkg update && opkg upgrade luci-app-capmon` |
 
-The script detects your package manager, installs the matching public key and adds the feed, Visit the [Feed](https://fullband7.github.io/openwrt-capmon/assets/feed/) page for full instructions.
+The script detects your package manager, installs the matching public key and adds the feed, Visit the [Feed](https://fullband7.github.io/openwrt-capmon/feed/) page for full instructions.
 
 #### x86_64 build (thin clients)
 
